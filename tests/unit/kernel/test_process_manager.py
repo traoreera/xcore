@@ -329,3 +329,28 @@ def test_worker_formatter_renders_structured_fields():
     rendered = worker._worker_handler.formatter.format(record)
     assert "plugin=test_plugin" in rendered
     assert "error=boom" in rendered
+
+
+@pytest.mark.asyncio
+async def test_spawn_filters_dangerous_plugin_env(manager, mock_manifest):
+    """manifest.env ne doit ni overrider le guard ni injecter LD_*/PYTHON*."""
+    mock_manifest.env = {
+        "LD_PRELOAD": "/tmp/evil.so",
+        "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+        "PYTHONPATH": "/tmp/evil",
+        "_SANDBOX_MAX_MEM_MB": "0",
+        "PATH": "/evil/bin",
+        "home": "/tmp/evil",  # HOME en minuscules -> même variable pour le guard
+        "MY_APP_KEY": "s3cret",
+    }
+    with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_spawn:
+        mock_spawn.return_value = MagicMock()
+        await manager._spawn()
+
+        env = mock_spawn.call_args.kwargs["env"]
+        assert env["MY_APP_KEY"] == "s3cret"
+        assert env["_SANDBOX_MAX_MEM_MB"] == "128"
+        assert env["PATH"] == "/usr/sandbox:/bin"
+        assert env["HOME"] != "/tmp/evil"
+        for bad in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONPATH"):
+            assert bad not in env
