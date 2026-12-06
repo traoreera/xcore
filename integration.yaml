@@ -2,10 +2,10 @@ app:
   name: my-app
   env: development
   debug: true
-  secret_key: "vjherbvjhe"
+  secret_key: "${APP_SECRET_KEY}"
   #dotenv: "./extensions/.env"
   plugin_prefix: "/app"
-  server_key: "rhverujierf"
+  server_key: "${SERVER_KEY}"
   server_key_iterations: 100000
   plugin_tags:
     - "test"
@@ -45,7 +45,7 @@ plugins:
   directory: ./app
 
   # Clé HMAC-SHA256 utilisée pour vérifier plugin.sig
-  secret_key: "67e192bc581337d646cda6051e5fb9e1f66b1bfaf00db37f5aa1c508fc21ebe6"
+  secret_key: "${PLUGIN_SIGNING_KEY}"
 
   # true = refuse tout plugin Trusted non signé
   strict_trusted: false
