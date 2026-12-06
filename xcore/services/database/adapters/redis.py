@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ....kernel.observability import get_logger
+from ...base import redact_url
 
 if TYPE_CHECKING:
     from ....configurations.sections import DatabaseConfig
@@ -43,7 +44,9 @@ class RedisAdapter:
         )
         self._client = aioredis.Redis(connection_pool=pool)
         await self._client.ping()
-        logger.info("redis connected", adapter=self.name, url_prefix=self.url[:10])
+        logger.info(
+            "redis connected", adapter=self.name, url_prefix=redact_url(self.url)[:18]
+        )
 
     async def disconnect(self) -> None:
         if self._client:

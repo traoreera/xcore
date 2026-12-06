@@ -4,12 +4,21 @@ base.py — Contrat commun pour tous les services xcore.
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .container import ServiceContainer
+
+
+_CREDENTIALS_RE = re.compile(r"(://)[^/@\s]+@")
+
+
+def redact_url(url: str) -> str:
+    """Masque ``user:password@`` dans une URL de connexion avant exposition."""
+    return _CREDENTIALS_RE.sub(r"\1***@", url)
 
 
 class ServiceStatus(str, Enum):

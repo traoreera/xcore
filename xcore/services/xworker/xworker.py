@@ -7,7 +7,7 @@ from __future__ import annotations
 import contextlib
 from typing import Any
 
-from xcore.services.base import BaseService, ServiceStatus
+from xcore.services.base import BaseService, ServiceStatus, redact_url
 
 from ...configurations.sections import WorkerConfig
 from ...kernel.observability import get_logger
@@ -95,7 +95,7 @@ class WorkerService(BaseService):
             conn.release()
             logger.info(
                 "worker service ready",
-                broker=self._cfg.broker_url,
+                broker=redact_url(self._cfg.broker_url),
                 queues=self._cfg.queues,
                 concurrency=self._cfg.concurrency,
             )
@@ -115,7 +115,7 @@ class WorkerService(BaseService):
             conn = _celery_worker.connection_for_read()
             conn.ensure_connection(max_retries=1)
             conn.release()
-            return True, f"broker {self._cfg.broker_url} accessible"
+            return True, f"broker {redact_url(self._cfg.broker_url)} accessible"
         except Exception as exc:
             return False, f"broker inaccessible : {exc}"
 
@@ -123,7 +123,7 @@ class WorkerService(BaseService):
         return {
             "name": self.name,
             "status": self._status.value,
-            "broker_url": self._cfg.broker_url,
+            "broker_url": redact_url(self._cfg.broker_url),
             "queues": self._cfg.queues,
             "concurrency": self._cfg.concurrency,
             "registered_tasks": (
