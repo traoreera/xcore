@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import hmac
 import json
@@ -30,16 +31,20 @@ class SignatureError(Exception):
 def _should_ignore(path: Path, root: Path) -> bool:
     rel = path.relative_to(root)
 
-    if (
-        any(part in SECURITY_IGNORE for part in rel.parts)
-        or path.name in SECURITY_IGNORE
+    if any(part in SECURITY_IGNORE for part in rel.parts):
+        return True
+
+    # Les motifs avec '*' ("*.md", "*.json") doivent être interprétés —
+    # la comparaison littérale précédente ne les matchait jamais.
+    name = path.name
+    rel_posix = rel.as_posix()
+    if any(
+        fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel_posix, pattern)
+        for pattern in SECURITY_IGNORE
     ):
         return True
 
     if path.suffix in {".pyc", ".pyo"}:
-        return True
-
-    if path.is_symlink():
         return True
 
     return False
@@ -85,8 +90,16 @@ def _compute_hmac(manifest, secret_key: bytes) -> str:
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
 
+        # Un symlink doit pointer à l'intérieur du plugin : sinon son contenu
+        # (hors src/) échapperait à la signature. On hashe la cible résolue.
+        target = path.resolve() if path.is_symlink() else path
+        if path.is_symlink() and not target.is_relative_to(root):
+            raise SignatureError(
+                f"[{manifest.name}] Lien symbolique hors du plugin : {rel}"
+            )
+
         # hash contenu streaming
-        with open(path, "rb") as f:
+        with open(target, "rb") as f:
             while chunk := f.read(8192):
                 h.update(chunk)
 
