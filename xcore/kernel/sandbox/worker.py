@@ -60,6 +60,111 @@ RECYCLE_EXIT_CODE = _leaf("xcore.kernel.sandbox.codes").RECYCLE_EXIT_CODE
 # qui partageraient le même FilesystemGuard (requis pour la sécurité sandbox).
 _sandbox_in_guard: ContextVar[bool] = ContextVar("sandbox_in_guard", default=False)
 
+# Modules qu'un plugin sandboxé ne peut PAS importer — ni directement, ni via
+# importlib, ni comme sous-module d'un package autorisé (matching par
+# préfixe de chemin, pas par root seul : `xcore.kernel.sandbox.worker` et
+# `asyncio.base_events` passaient tous les deux avec un check par root).
+#
+# Deux familles :
+#  - auto-référence : `__main__` / `xcore.kernel.sandbox.*` exposent ce module
+#    worker lui-même — builtins_open, os, sys, _sandbox_in_guard (le
+#    ContextVar qui désactive TOUT le guard d'un `.set(True)`).
+#  - accélérateurs C / modules internes : chaque module Python interdit a son
+#    équivalent `_xxx` importable qui contournerait les patchs
+#    (`_pickle.loads`, `_socket.socket`, `_sqlite3.connect`,
+#    `_posixsubprocess.fork_exec`, `_io.open`, `_frozen_importlib.__import__`…).
+#  - asyncio.* autorisé pour le plugin, mais ses sous-modules internes
+#    exposent os/socket/subprocess en attributs de module.
+_FORBIDDEN_MODULES = frozenset(
+    {
+        "__main__",
+        "__mp_main__",
+        "worker",
+        # worker.py SEUL est interdit : c'est le seul module du package qui
+        # détient les secrets (os, sys, _sandbox_in_guard, open original).
+        # Les autres (process_manager, ipc…) sont déjà importés par
+        # xcore/__init__ — les bloquer casserait `import xcore.sdk` sans rien
+        # protéger (leurs attributs restent accessibles de toute façon).
+        "xcore.kernel.sandbox.worker",
+        "sqlite3",
+        "dbm",
+        "_pickle",
+        "_socket",
+        "_sqlite3",
+        "_posixsubprocess",
+        "_resource",
+        "_ssl",
+        "_thread",
+        "_imp",
+        "_io",
+        "_frozen_importlib",
+        "_xxsubinterpreters",
+        "_interpreters",
+        "_testcapi",
+        "_testinternalcapi",
+        "_dbm",
+        "_gdbm",
+        "zipimport",
+        "nt",
+        "msvcrt",
+        "winreg",
+        "asyncio.base_events",
+        "asyncio.unix_events",
+        "asyncio.windows_events",
+        "asyncio.base_subprocess",
+        "asyncio.subprocess",
+        "asyncio.selector_events",
+        "os",
+        "posix",  # module bas niveau sous os sur Unix — accès quasi équivalent
+        "pwd",
+        "grp",
+        "sys",
+        "subprocess",
+        "shutil",
+        "signal",
+        "ctypes",
+        "cffi",
+        "mmap",
+        "socket",
+        "ssl",
+        "http",
+        "urllib",
+        "httpx",
+        "requests",
+        "aiohttp",
+        "websockets",
+        "importlib",
+        "imp",
+        "builtins",
+        "inspect",
+        "gc",
+        "tracemalloc",
+        "dis",
+        "tempfile",
+        "glob",
+        "pickle",
+        "shelve",
+        "marshal",
+        "multiprocessing",
+        "threading",
+        "concurrent",
+        "pty",
+        "termios",
+        "tty",
+        "fcntl",
+        "resource",
+    }
+)
+
+
+def _is_forbidden(name: str) -> bool:
+    """Vrai si `name` ou un de ses packages parents est dans _FORBIDDEN_MODULES."""
+    parts = name.lstrip(".").split(".")
+    return any(
+        ".".join(parts[:i]) in _FORBIDDEN_MODULES for i in range(1, len(parts) + 1)
+    )
+
+
 # _TextFormatter (le même que le process principal, xcore/kernel/observability/
 # logging.py) et non un simple format="..." : un basicConfig(format=...) plein
 # texte ignore les champs structurés passés en kwargs (logger.info(msg, plugin=...))
@@ -178,7 +283,11 @@ def _needs_recycle() -> bool:
         return False
 
 
-builtins_open = _builtins_module.open
+# Capturé par FilesystemGuard.__init__ AVANT install() — ne pas garder de
+# référence globale : `__main__.builtins_open` serait un open() non patché
+# accessible à tout import de __main__ / xcore.kernel.sandbox.worker.
+def _original_builtins_open():
+    return _builtins_module.open
 
 
 def _install_subprocess_guard(block) -> None:
@@ -248,6 +357,33 @@ def _install_subprocess_guard(block) -> None:
     _asyncio.subprocess.create_subprocess_exec = _blocked_create_subprocess
     _asyncio.subprocess.create_subprocess_shell = _blocked_create_subprocess
 
+    # Réseau : `import socket` est interdit, mais le module est DÉJÀ chargé
+    # par asyncio — `asyncio.open_connection` / `loop.create_connection`
+    # Aboutiraient à un vrai socket. On patche la classe et les helpers DNS
+    # sur le module déjà en mémoire (asyncio garde la même référence).
+    try:
+        import socket as _socket
+
+        def _blocked_socket_init(self, *args, **kwargs):
+            block("socket.socket()", args)
+
+        _socket.socket.__init__ = _blocked_socket_init
+        for _fname in (
+            "create_connection",
+            "socketpair",
+            "fromfd",
+            "fromshare",
+            "getaddrinfo",
+            "gethostbyname",
+            "gethostbyname_ex",
+            "gethostbyaddr",
+            "getnameinfo",
+        ):
+            if hasattr(_socket, _fname):
+                setattr(_socket, _fname, _blocked_spawn(f"socket.{_fname}"))
+    except ImportError:
+        pass
+
 
 class FilesystemGuard:
     """
@@ -294,7 +430,7 @@ class FilesystemGuard:
 
         self._allowed = _resolve_safe(allowed_paths, ["data/"])
         self._denied = _resolve_safe(denied_paths, ["src/"])
-        self._original_open = builtins_open
+        self._original_open = _original_builtins_open()
 
     @property
     def _in_guard(self) -> bool:
@@ -487,50 +623,6 @@ class FilesystemGuard:
 
         # ── Couche 2 : Exécution dynamique ────────────────────────────────────
 
-        _FORBIDDEN_MODULES = frozenset(
-            {
-                "os",
-                "posix",  # module bas niveau sous os sur Unix — accès quasi équivalent
-                "pwd",
-                "grp",
-                "sys",
-                "subprocess",
-                "shutil",
-                "signal",
-                "ctypes",
-                "cffi",
-                "mmap",
-                "socket",
-                "ssl",
-                "http",
-                "urllib",
-                "httpx",
-                "requests",
-                "aiohttp",
-                "websockets",
-                "importlib",
-                "imp",
-                "builtins",
-                "inspect",
-                "gc",
-                "tracemalloc",
-                "dis",
-                "tempfile",
-                "glob",
-                "pickle",
-                "shelve",
-                "marshal",
-                "multiprocessing",
-                "threading",
-                "concurrent",
-                "pty",
-                "termios",
-                "tty",
-                "fcntl",
-                "resource",
-            }
-        )
-
         _real_import = builtins.__import__
         _real_exec = builtins.exec  # capture BEFORE patching
         _real_eval = builtins.eval
@@ -539,8 +631,7 @@ class FilesystemGuard:
         def _guarded_import(name, *args, **kwargs):
             if guard._in_guard:
                 return _real_import(name, *args, **kwargs)
-            root = name.split(".")[0]
-            if root in _FORBIDDEN_MODULES:
+            if _is_forbidden(name):
                 _block(f"__import__('{name}')", name)
             return _real_import(name, *args, **kwargs)
 
@@ -577,8 +668,7 @@ class FilesystemGuard:
         def _guarded_import_module(name, package=None):
             if guard._in_guard:
                 return _real_import_module(name, package)
-            root = name.lstrip(".").split(".")[0]
-            if root in _FORBIDDEN_MODULES:
+            if _is_forbidden(name):
                 _block(f"importlib.import_module('{name}')", name)
             return _real_import_module(name, package)
 
@@ -590,8 +680,7 @@ class FilesystemGuard:
         def _guarded_find_spec(name, *args, **kwargs):
             if guard._in_guard:
                 return _real_find_spec(name, *args, **kwargs)
-            root = name.split(".")[0]
-            if root in _FORBIDDEN_MODULES:
+            if _is_forbidden(name):
                 _block(f"importlib.util.find_spec('{name}')", name)
             return _real_find_spec(name, *args, **kwargs)
 
