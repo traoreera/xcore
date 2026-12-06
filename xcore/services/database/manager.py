@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from ...configurations.sections import DatabaseConfig
 
 from ...kernel.observability import get_logger
-from ..base import BaseService, ServiceStatus
+from ..base import BaseService, ServiceStatus, redact_url
 
 logger = get_logger("xcore.services.database")
 
@@ -103,6 +103,7 @@ class DatabaseManager(BaseService):
             "name": self.name,
             "status": self._status.value,
             "connections": {
-                name: getattr(a, "url", "?")[:40] for name, a in self.adapters.items()
+                name: redact_url(getattr(a, "url", "?"))[:60]
+                for name, a in self.adapters.items()
             },
         }

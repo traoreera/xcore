@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from .xworker.xworker import WorkerService
 
 from ..kernel.observability import get_logger
-from .base import BaseService, BaseServiceProvider
+from .base import BaseService, BaseServiceProvider, redact_url
 
 logger = get_logger("xcore.services.container")
 
@@ -161,7 +161,11 @@ class XWorkerServiceProvider(BaseServiceProvider):
         await svc.init()
         container._services["worker_service"] = svc
         container._raw["worker"] = svc
-        logger.info("xworker initialized", broker=cfg.broker_url, queues=cfg.queues)
+        logger.info(
+            "xworker initialized",
+            broker=redact_url(cfg.broker_url),
+            queues=cfg.queues,
+        )
 
 
 class ExtensionServiceProvider(BaseServiceProvider):
