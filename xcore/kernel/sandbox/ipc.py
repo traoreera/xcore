@@ -27,6 +27,12 @@ class IPCProcessDead(IPCError):
     pass
 
 
+# Doit rester cohérent avec la limite passée à create_subprocess_exec
+# (process_manager._spawn) : en dessous, readline() rejette les réponses
+# avant que max_output_size ne puisse les mesurer.
+DEFAULT_MAX_OUTPUT_SIZE = 512 * 1024
+
+
 @dataclass
 class IPCResponse:
     success: bool
@@ -41,7 +47,7 @@ class IPCChannel:
         self,
         process: asyncio.subprocess.Process,
         timeout: float = 10.0,
-        max_output_size: int = 512 * 1024,
+        max_output_size: int = DEFAULT_MAX_OUTPUT_SIZE,
     ) -> None:
         self._process = process
         self._timeout = timeout
