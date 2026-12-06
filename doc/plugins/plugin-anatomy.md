@@ -55,7 +55,7 @@ entry_point: "src/main.py"
 1.  **Unique ID**: Must be snake_case.
 2.  **Semantic Versioning**: Used for dependency resolution.
 3.  **Compatibility**: Xcore will refuse to load the plugin if the framework version is lower.
-4.  **Mode**: `trusted` (native) or `sandboxed` (isolated).
+4.  **Mode**: `trusted` (native, in-process), `sandboxed` (isolated subprocess) or `ephemeral` (in-process, pooled). `trusted` and `ephemeral` run inside the kernel — treat `execution_mode` as an installation-time trust decision, not a runtime sandbox. See [Execution Modes](../kernel/execution-modes.md).
 
 #### 2. Dependencies
 Declare other plugins your plugin depends on. Xcore uses this to determine the loading order (**Waves**).
@@ -73,10 +73,19 @@ Permissions are **fail-closed**. If not declared here, they are denied by defaul
 
 ```yaml linenums="11"
 permissions:
-  - "service:db:read"
-  - "service:cache:*"
-  - "plugin:logger:log"
+  - resource: "db.*"          # glob pattern on the target resource
+    actions: ["read", "write"]
+    effect: allow
+  - resource: "cache.*"
+    actions: ["read"]
+    effect: allow
+  - resource: "os.*"
+    actions: ["*"]
+    effect: deny
 ```
+
+!!! danger "Omitting `permissions:` denies everything"
+    A plugin without a `permissions` block gets a **DENY ALL** policy — every action it exposes is refused at runtime. This is intentional (a compromised plugin can't act without grants), but it means a plugin written without this block is broken on arrival. Declare at least one rule, e.g. `- resource: "*"` / `actions: ["*"]` / `effect: allow` for a fully trusted plugin. See [Permissions & Policies](./permissions.md).
 
 #### 4. Sandbox Restrictions
 Relevant only for `execution_mode: sandboxed`.
@@ -133,10 +142,10 @@ See the [Ephemeral Plugins](./ephemeral-plugins.md) guide for details.
 | `name` | `str` | **Required** | Unique identifier for the plugin. |
 | `version` | `str` | **Required** | Plugin version (SemVer). |
 | `framework_version`| `str` | `"*"` | Minimum Xcore version required. |
-| `execution_mode` | `str` | `"legacy"` | `trusted`, `sandboxed`, or `ephemeral`. |
+| `execution_mode` | `str` | `"sandboxed"` | `trusted`, `sandboxed`, or `ephemeral`. Unset defaults to `sandboxed` (fail-closed). |
 | `entry_point` | `str` | `"src/main.py"` | Path to the file containing `class Plugin`. |
 | `requires` | `list` | `[]` | List of dependency objects (name + version). |
-| `permissions` | `list` | `[]` | Explicit permissions for services and IPC. |
+| `permissions` | `list` | omitted → **DENY ALL** | Explicit permissions for services and IPC. Omit the block and every action is refused. |
 | `ephemeral` | `dict` | `{}` | Warm pool settings (only for `execution_mode: ephemeral`). |
 | `extra` | `dict` | `{}` | Arbitrary configuration parameters. |
 
