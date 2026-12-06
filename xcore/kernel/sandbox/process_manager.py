@@ -174,7 +174,20 @@ class SandboxProcessManager:
             "_SANDBOX_MAX_CPU_LIFETIME_SEC": str(self.config.max_cpu_lifetime_seconds),
             "LOG_LEVEL": self._log_level,
         }
-        env |= self.manifest.env
+        # manifest.env : jamais d'override des variables du guard (PATH, HOME,
+        # _SANDBOX_*, LOG_LEVEL, PYTHON*) ni des variables de chargement
+        # (LD_*/DYLD_* — LD_PRELOAD injecterait du code natif au exec, avant
+        # tout guard Python ; PYTHON* redirigerait l'interpréteur).
+        for key, value in self.manifest.env.items():
+            ku = key.upper()
+            if ku in env or ku.startswith(("LD_", "DYLD_", "PYTHON", "_SANDBOX_")):
+                logger.warning(
+                    "plugin env var filtered",
+                    plugin=self.manifest.name,
+                    key=key,
+                )
+                continue
+            env[key] = value
 
         self._process = await asyncio.create_subprocess_exec(
             python,
