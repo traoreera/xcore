@@ -309,7 +309,12 @@ class Xcore:
         plugins = self.plugins
 
         async def _call(plugin: str, action: str, payload: dict, tenant_id: str):
-            return await plugins.call(plugin, action, payload, tenant_id=tenant_id)
+            # caller="outbox" : les intentions passent par IPCAuthMiddleware comme
+            # n'importe quel appelant — le plugin cible doit l'autoriser dans
+            # allowed_callers. caller=None serait un bypass de la ACL IPC.
+            return await plugins.call(
+                plugin, action, payload, tenant_id=tenant_id, caller="outbox"
+            )
 
         outbox.bind(_call)
         outbox.start()
