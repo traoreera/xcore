@@ -131,7 +131,9 @@ class OutboxService(BaseService):
         self._handlers: dict[str, Handler] = {}
         self._loop_task: asyncio.Task | None = None
         self._wake = asyncio.Event()
-        self._last_purge = 0.0
+        # -inf : la première purge doit toujours tourner — avec 0.0, un
+        # monotonic() < 300 s (machine/runner fraîchement booté) la sautait.
+        self._last_purge = float("-inf")
         self._counts: dict[str, int] = {}
         self._sql: dict[str, str] = {}
 
