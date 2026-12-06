@@ -868,8 +868,25 @@ def _parse_manifest_file(fname, manifest_path, manifest: _PluginManifest):
 
 
 def _send(transport, data: dict) -> None:
-    line = json.dumps(data) + "\n"
-    transport.write(line.encode("utf-8"))
+    # Une réponse non sérialisable (plugin retournant un objet exotique)
+    # ou un transport fermé ne doit pas tuer la boucle du worker.
+    try:
+        line = json.dumps(data) + "\n"
+    except (TypeError, ValueError):
+        line = (
+            json.dumps(
+                {
+                    "status": "error",
+                    "msg": "réponse non sérialisable",
+                    "code": "serialization_error",
+                }
+            )
+            + "\n"
+        )
+    try:
+        transport.write(line.encode("utf-8"))
+    except Exception as e:
+        logger.debug("ipc send failed", error=str(e))
 
 
 def _trace_id_from_carrier(carrier: dict | None) -> str | None:

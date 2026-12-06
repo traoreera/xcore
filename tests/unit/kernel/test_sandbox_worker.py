@@ -325,3 +325,39 @@ class TestFilesystemGuardEdgeCases:
         guard.is_allowed(malicious_path)
         # Should either be False (denied) or resolved to actual path
         # The important thing is it doesn't actually allow access to /etc/passwd
+
+
+class TestSend:
+    """_send must never crash the worker loop."""
+
+    def test_send_serializes_normal_response(self):
+        import json
+        from unittest.mock import MagicMock
+
+        from xcore.kernel.sandbox.worker import _send
+
+        transport = MagicMock()
+        _send(transport, {"status": "ok", "data": 1})
+        written = transport.write.call_args[0][0]
+        assert json.loads(written) == {"status": "ok", "data": 1}
+
+    def test_send_falls_back_on_unserializable(self):
+        import json
+        from unittest.mock import MagicMock
+
+        from xcore.kernel.sandbox.worker import _send
+
+        transport = MagicMock()
+        _send(transport, {"status": "ok", "result": object()})
+        payload = json.loads(transport.write.call_args[0][0])
+        assert payload["status"] == "error"
+        assert payload["code"] == "serialization_error"
+
+    def test_send_swallows_transport_errors(self):
+        from unittest.mock import MagicMock
+
+        from xcore.kernel.sandbox.worker import _send
+
+        transport = MagicMock()
+        transport.write.side_effect = BrokenPipeError("closed")
+        _send(transport, {"status": "ok"})  # must not raise
