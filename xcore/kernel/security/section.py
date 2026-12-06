@@ -48,6 +48,35 @@ FORBIDDEN_ATTRIBUTES = {
 }
 
 DEFAULT_FORBIDDEN = {
+    # Auto-référence du worker : `import __main__` expose builtins_open,
+    # os, sys et _sandbox_in_guard (ContextVar qui désactive tout le guard).
+    "__main__",
+    "__mp_main__",
+    "worker",
+    # Accélérateurs C / modules internes : équivalents importables des
+    # modules interdits qui contourneraient les patchs runtime.
+    "sqlite3",
+    "dbm",
+    "_pickle",
+    "_socket",
+    "_sqlite3",
+    "_posixsubprocess",
+    "_resource",
+    "_ssl",
+    "_thread",
+    "_imp",
+    "_io",
+    "_frozen_importlib",
+    "_xxsubinterpreters",
+    "_interpreters",
+    "_testcapi",
+    "_testinternalcapi",
+    "_dbm",
+    "_gdbm",
+    "zipimport",
+    "nt",
+    "msvcrt",
+    "winreg",
     "posix",
     "pwd",
     "grp",
