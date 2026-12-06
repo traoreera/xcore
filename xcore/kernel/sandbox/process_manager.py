@@ -157,8 +157,12 @@ class SandboxProcessManager:
 
         worker_path = Path(__file__).parent / "worker.py"
 
-        venv_py = self.manifest.plugin_dir / "venv" / "bin" / "python"
-        python = str(venv_py) if venv_py.exists() else sys.executable
+        # Toujours l'interpréteur du kernel : un plugin peut shipper
+        # venv/bin/python — script arbitraire ou .pth malveillant exécuté au
+        # démarrage, hors de tout guard, et venv/ n'est pas couvert par la
+        # signature. Les dépendances d'un plugin sandboxé passent par src/
+        # et les imports whitelistés, pas par un interpréteur fourni.
+        python = sys.executable
         sandbox_home = (self.manifest.plugin_dir / "sandbox").resolve()
         sandbox_home.mkdir(parents=True, exist_ok=True)
 
