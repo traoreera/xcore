@@ -354,3 +354,20 @@ async def test_spawn_filters_dangerous_plugin_env(manager, mock_manifest):
         assert env["HOME"] != "/tmp/evil"
         for bad in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONPATH"):
             assert bad not in env
+
+
+@pytest.mark.asyncio
+async def test_spawn_never_uses_plugin_venv_python(manager, mock_manifest, tmp_path):
+    """Un venv/bin/python fourni par le plugin ne doit jamais être exécuté."""
+    import sys
+
+    venv_py = tmp_path / "venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_text("#!/bin/sh\nexec /bin/echo pwned\n")
+    venv_py.chmod(0o755)
+
+    with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_spawn:
+        mock_spawn.return_value = MagicMock()
+        await manager._spawn()
+
+        assert mock_spawn.call_args.args[0] == sys.executable
