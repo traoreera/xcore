@@ -129,6 +129,7 @@ class TestRestartCounterReset:
         mgr._process = MagicMock(returncode=None, wait=AsyncMock(return_value=1))
         mgr._state = ProcessState.RUNNING
         mgr._spawn = AsyncMock()
+        mgr._ping_check = AsyncMock()
         return mgr
 
     async def test_crash_after_a_long_stable_run_starts_a_fresh_sequence(self, manager):

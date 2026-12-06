@@ -20,7 +20,12 @@ from ..observability import get_logger
 if TYPE_CHECKING:
     from ..runtime.loader import PluginLoader
 
-from .ipc import IPCChannel, IPCProcessDead, IPCTimeoutError
+from .ipc import (
+    DEFAULT_MAX_OUTPUT_SIZE,
+    IPCChannel,
+    IPCProcessDead,
+    IPCTimeoutError,
+)
 from .isolation import RECYCLE_EXIT_CODE, DiskQuotaExceeded, DiskWatcher
 
 logger = get_logger("xcore.sandbox.process_manager")
@@ -180,6 +185,9 @@ class SandboxProcessManager:
             stderr=asyncio.subprocess.PIPE,
             cwd=str(self.manifest.plugin_dir),
             env=env,
+            # Sans limit explicite, le StreamReader stdout reste à 64 Kio :
+            # toute réponse > 64 Kio échouait avant le contrôle max_output_size.
+            limit=DEFAULT_MAX_OUTPUT_SIZE + 4096,
             # user='xcore',
             # group='sandbox'
         )
@@ -349,7 +357,7 @@ class SandboxProcessManager:
 
             try:
                 await self._spawn()
-                # await self._ping_check()
+                await self._ping_check()
             except Exception as e:
                 logger.error("spawn failed", plugin=self.manifest.name, error=str(e))
                 continue

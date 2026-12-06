@@ -195,7 +195,10 @@ async def test_manager_handle_crash_restart_success(manager, mock_manifest):
     manager._process.returncode = None
     manager._process.wait = AsyncMock(return_value=1)
 
-    with patch.object(manager, "_spawn", new_callable=AsyncMock) as mock_spawn:
+    with (
+        patch.object(manager, "_spawn", new_callable=AsyncMock) as mock_spawn,
+        patch.object(manager, "_ping_check", new_callable=AsyncMock),
+    ):
         # Simulate crash
         await manager._handle_crash()
 
