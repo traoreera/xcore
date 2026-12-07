@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **Audit de sécurité complet + correctifs (7 PRs)** — revue approfondie du kernel, du sandbox, de la tenancy et des services. Détail dans `AUDIT.md`.
+  - **Sandbox** : fermeture de plusieurs vecteurs d'évasion (`import __main__`/worker exposant `builtins_open` et le flag du guard, modules `asyncio.*` donnant accès à `os`/`socket`/`subprocess` via attributs, `manifest.env` non filtré permettant de désactiver les quotas ou injecter `LD_PRELOAD`, interpréteur `venv/bin/python` fourni par le plugin exécuté sans signature, `socket` déjà chargé par asyncio patché au runtime).
+  - **IPC sandbox** : chaque requête porte désormais `ipc_id` + `ipc_token` par worker, echo obligatoire dans la réponse — les lignes forgées écrites directement sur stdout par du code plugin sont ignorées.
+  - **IPC admin** : nouvelle clé optionnelle `app.admin_key` dédiée aux routes mutantes (`enable`/`disable`/`reload`/`load`/`unload`) — la clé standard ne donne plus le god-mode. Rétrocompatible : sans `admin_key`, comportement inchangé.
+  - **Tenancy** : le tenant est désormais lié au principal authentifié (claim `tenant` ou `user.tenant` dans `AuthPayload` prime sur `X-Tenant-ID`) — fin de l'IDOR cross-tenant par header spoofé.
+  - **Durcissement** : signature des plugins corrigée (vrais motifs glob, symlinks vérifiés), credentials masqués dans les status/health, outbox soumise à `allowed_callers`, worker robuste face aux réponses non-sérialisables, purge outbox réparée (`_last_purge` initialisé à `-inf`).
+  - **Dette** : retry limité aux timeouts (plus de doublons d'effets de bord), `RedisCacheBackend.keys()` via `SCAN` itératif, `.env` plugin scopé à son manifeste (fini la fuite `${VAR}` cross-plugin), marketplace exige `https` (clé API Bearer).
+
+### Notes
+- `app.admin_key` est opt-in : décommenter `admin_key:` dans `integration.yaml` pour activer la séparation des clés IPC.
+
 ## [2.8.1] - 2026-10-07
 
 ### Added
