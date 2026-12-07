@@ -773,6 +773,8 @@ The runtime MUST support:
 
 Cluster communication MUST NOT trust a node solely because it is reachable on the network.
 
+**In-repo precedent (v2.9.x):** the sandbox IPC channel already implements per-request message authentication — each request carries a random `ipc_id` plus a per-worker `ipc_token`, the worker echoes both, and the kernel drops any line that does not match (`xcore/kernel/sandbox/ipc.py`, `worker.py`). V3's wire protocol should adopt the same pattern at cluster scope: a per-node secret plus per-message correlation IDs, so forged or replayed frames are rejected before reaching the router.
+
 ---
 
 # 26. Plugin Location Transparency
