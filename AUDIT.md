@@ -16,13 +16,13 @@ Branche : `fix/sandbox-escape-vectors` (3 commits)
 | R1 | `asyncio.base_events.os` accessible **par attribut** → `os.write(1,…)`/`os.read(0,…)` non patchés → désync IPC possible (pas d'évasion fs/réseau). Fix propre = token IPC par worker | Reste un angle mort étroit : un plugin très motivé pourrait brouiller le canal de communication interne, mais sans lire de fichiers ni ouvrir de réseau | ⏳ résiduel documenté |
 
 ## PR-2 — `fix(tenancy): bind tenant to authenticated principal`
-Branche : `fix/tenant-principal-binding` (à créer)
+Branche : `fix/tenant-principal-binding`
 
 **En une phrase** : n'importe quel appelant peut déclarer être n'importe quelle organisation via un simple header HTTP — et les clés de chiffrement par tenant en découlent.
 
 | # | Finding | Explication simple | Statut |
 |---|---------|--------------------|--------|
-| C4 | `X-Tenant-ID` auto-asserté sans lien avec le principal authentifié → IDOR cross-tenant. Amplifié par `keys.data_key()` : clé HKDF dérivée du tenant courant → secrets d'une autre org déchiffrables | Envoyer `X-Tenant-ID: victime` suffisait à accéder aux données d'une autre organisation — et à dériver sa clé de chiffrement | ⏳ bloqué : décision produit sur la claim tenant dans `AuthPayload` |
+| C4 | `X-Tenant-ID` auto-asserté sans lien avec le principal authentifié → IDOR cross-tenant. Amplifié par `keys.data_key()` : clé HKDF dérivée du tenant courant → secrets d'une autre org déchiffrables | Envoyer `X-Tenant-ID: victime` suffisait à accéder aux données d'une autre organisation — et à dériver sa clé de chiffrement. Fix : claim `tenant` (ou `user.tenant`) dans `AuthPayload` prime silencieusement sur le header ; sans claim, mode dégradé inchangé | ✅ corrigé |
 
 ## PR-3 — `fix(security): hardening pass` → PR #322
 Branche : `fix/security-hardening` (6 commits)
