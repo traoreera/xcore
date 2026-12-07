@@ -48,13 +48,21 @@ Branche : `docs/plugin-contract-and-hygiene` (en cours)
 | D2 | `execution_mode` auto-déclaré (trusted/ephemeral = in-process, scan non-bloquant) — à documenter comme décision d'installation | Le plugin choisit lui-même son niveau de confiance — un plugin "trusted" s'exécute dans le kernel sans sandbox | ✅ corrigé |
 | H6 | Hygiène repo : `db.sqlite3` tracké dans git ; secrets dev dans `integration.yaml` ; vieux checkout `/home/nicedev/devs-works` à supprimer (action manuelle) | Secrets de dev remplacés par `${VAR}` ; `db.sqlite3` était déjà gitignoré (jamais tracké) | ✅ corrigé |
 
-## Findings 🟡 non planifiés (nice-to-have / dette)
+## PR-5 — `fix(security-debt)` → dette 🟡
+Branche : `fix/security-debt` (4 commits)
 
-- `RetryMiddleware` retente `code=="exception"` → doublons d'effets de bord non idempotents (documenter)
-- `RedisCacheBackend.keys()` = `KEYS *` bloquant sur gros dataset
-- `TenantAwareDB.__getattr__`/`.engine` exposent la DB brute → isolation contournable (limite "trusted" à assumer)
-- `_inject_dotenv` pollue `os.environ` du kernel → variables visibles par les `${VAR}` des autres plugins
-- `marketplace/client.py` accepte `http://` (clé API en clair)
+Petites corrections de la dette listée plus bas — aucune urgente, mais autant les solder proprement.
+
+| # | Finding | Explication simple | Statut |
+|---|---------|--------------------|--------|
+| D3 | `RetryMiddleware` retentait `code=="exception"` → doublons d'effets de bord sur actions non idempotentes | En cas d'erreur, le middleware rejouait l'appel — une action "créer une commande" pouvait être exécutée deux fois. Fix : retry uniquement sur `code=="timeout"` | ✅ corrigé |
+| D4 | `RedisCacheBackend.keys()` = `KEYS *` bloquant sur gros dataset | `KEYS *` gèle tout le serveur Redis pendant le scan. Fix : itération `SCAN` par curseur, comme `clear()` le faisait déjà | ✅ corrigé |
+| D5 | `_inject_dotenv` polluait `os.environ` du kernel → `${VAR}` d'un plugin visible par les autres | Le `.env` d'un plugin était injecté dans l'environnement global : le plugin suivant pouvait lire ses secrets via `${VAR}`. Fix : parsing via `dotenv_values()`, fallback local à la résolution du manifeste | ✅ corrigé |
+| D6 | `marketplace/client.py` acceptait `http://` → clé API en clair | L'URL du marketplace en `http://` envoyait la clé API en Bearer non chiffré. Fix : `https` obligatoire, `http` toléré uniquement sur loopback | ✅ corrigé |
+
+## Findings 🟡 restants
+
+- `TenantAwareDB.__getattr__`/`.engine` exposent la DB brute → isolation contournable. **Limite assumée** : un plugin qui met la main sur l'objet DB brute sort du modèle d'isolation — à documenter comme contrainte "trusted" pour les plugins sandboxés.
 - `extensions/loader.py` : `importlib.import_module` sur config module (operator-trusted, OK)
 
 ## ✅ Points forts confirmés (pas de fix requis)
