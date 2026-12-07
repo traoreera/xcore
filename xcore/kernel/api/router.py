@@ -170,12 +170,26 @@ def build_router(
         body: CallRequest,
         request: Request,
     ) -> CallResponse:
-        from .auth import resolve_principal_from_request
+        from ..tenancy.services import _validate_tenant
+        from .auth import principal_tenant, resolve_principal_from_request
 
         tenant_id = getattr(request.state, "tenant_id", "default")
         # Résolution best-effort de l'utilisateur appelant via l'AuthBackend
         # enregistré — None si pas de backend/token, jamais d'erreur ici.
         principal = await resolve_principal_from_request(request)
+        # Tenant authentifié : le claim du principal prime sur X-Tenant-ID.
+        # Sans ce binding, un appelant choisissait librement son tenant
+        # (IDOR cross-tenant — les services tenant-aware font confiance au header).
+        bound_tenant = principal_tenant(principal)
+        if bound_tenant is not None:
+            try:
+                _validate_tenant(bound_tenant)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Tenant déclaré par le principal invalide.",
+                ) from None
+            tenant_id = bound_tenant
         result = await supervisor.call(
             plugin_name,
             action,

@@ -33,10 +33,20 @@ payload: AuthPayload = {
     "roles": ["admin", "viewer"],    # optional
     "permissions": ["write:users"],  # optional
     "user": {"org": "acme"},         # optional, arbitrary extra data
+    "tenant": "acme",                # optional — see below
 }
 ```
 
-Only `sub` is required; `roles`, `permissions`, and `user` are optional (`NotRequired`).
+Only `sub` is required; `roles`, `permissions`, `user`, and `tenant` are optional (`NotRequired`).
+
+### Tenant binding
+
+When `tenancy.enabled` is on, `X-Tenant-ID` alone does not prove anything — any caller can claim any organization. To bind the tenant to the authenticated identity, emit a tenant in the payload:
+
+- `"tenant": "acme"` (dedicated claim), or
+- `"user": {"tenant": "acme"}` (fallback).
+
+On plugin calls (`POST /ipc/{plugin}/{action}`), a tenant declared by the principal **overrides** the `X-Tenant-ID` header — silently, no error on mismatch. Requests without an authenticated principal keep using the header (unauthenticated/degraded mode). An invalid tenant claim is rejected with `400`.
 
 ---
 

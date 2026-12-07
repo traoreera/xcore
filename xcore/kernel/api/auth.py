@@ -12,6 +12,9 @@ class AuthPayload(TypedDict):
     roles: NotRequired[List[str]]
     permissions: NotRequired[List[str]]
     user: NotRequired[dict[str, Any]]
+    # Tenant organisationnel déclaré par le backend auth. Quand présent, il
+    # prime sur le header X-Tenant-ID (anti-IDOR cross-tenant).
+    tenant: NotRequired[str]
 
 
 class RequestAdapter(Protocol):
@@ -76,6 +79,22 @@ def get_current_principal() -> AuthPayload | None:
     l'AuthBackend enregistré — None si aucun token n'a été transmis ou résolu.
     """
     return _current_principal.get()
+
+
+def principal_tenant(payload: AuthPayload | None) -> str | None:
+    """
+    Tenant déclaré par le principal authentifié, s'il existe : claim
+    `tenant` dédiée, à défaut `user.tenant`. None si absent — l'appelant
+    doit alors retomber sur le tenant non authentifié (header/sous-domaine).
+    """
+    if not payload:
+        return None
+    tenant = payload.get("tenant")
+    if not tenant:
+        user = payload.get("user")
+        if isinstance(user, dict):
+            tenant = user.get("tenant")
+    return tenant or None
 
 
 async def resolve_principal_from_request(request: RequestAdapter) -> AuthPayload | None:
