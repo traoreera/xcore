@@ -956,6 +956,15 @@ def _parse_manifest_file(fname, manifest_path, manifest: _PluginManifest):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _stamp_ipc(response: dict, ipc_id, ipc_token) -> None:
+    """Écho ipc_id/ipc_token sur la réponse — le kernel ne accepte que la
+    réponse de la requête en cours, ignorant les lignes forgées écrites
+    directement sur fd 1 par du code plugin. Les valeurs sont écrasées
+    ici pour qu'un plugin ne puisse pas les fournir via son résultat."""
+    response["ipc_id"] = ipc_id
+    response["ipc_token"] = ipc_token
+
+
 def _send(transport, data: dict) -> None:
     # Une réponse non sérialisable (plugin retournant un objet exotique)
     # ou un transport fermé ne doit pas tuer la boucle du worker.
@@ -1066,16 +1075,21 @@ async def _run(plugin_dir: Path) -> bool:
         response: dict
         action = ""
         trace_id = None
+        ipc_id = None
+        ipc_token = None
         try:
             msg = json.loads(raw)
             action = msg.get("action", "")
             payload = msg.get("payload", {})
             trace_id = _trace_id_from_carrier(msg.get("trace_context"))
+            ipc_id = msg.get("ipc_id")
+            ipc_token = msg.get("ipc_token")
 
             if action == "ping":
                 response = {"status": "ok", "pong": True}
             elif action == "shutdown":
                 response = {"status": "ok", "msg": "shutdown"}
+                _stamp_ipc(response, ipc_id, ipc_token)
                 _send(transport, response)
                 break
             else:
@@ -1104,6 +1118,7 @@ async def _run(plugin_dir: Path) -> bool:
             logger.exception("handler error", action=action, trace_id=trace_id)
             response = {"status": "error", "msg": str(e), "code": "handler_error"}
 
+        _stamp_ipc(response, ipc_id, ipc_token)
         _send(transport, response)
 
         if _needs_recycle():

@@ -32,11 +32,29 @@ def mock_process():
     return process
 
 
+def _responder(mock_process, response_dict):
+    """AsyncMock side_effect : répond en écho ipc_id/ipc_token de la
+    dernière requête écrite sur stdin — comme le fait le vrai worker."""
+
+    async def _readline():
+        req = json.loads(mock_process.stdin.write.call_args[0][0].decode().strip())
+        resp = {
+            **response_dict,
+            "ipc_id": req["ipc_id"],
+            "ipc_token": req["ipc_token"],
+        }
+        return (json.dumps(resp) + "\n").encode()
+
+    return _readline
+
+
 @pytest.mark.asyncio
 async def test_ipc_call_success(mock_process):
     # Setup
     channel = IPCChannel(mock_process)
-    mock_process.stdout.readline.return_value = b'{"status": "ok", "result": 42}\n'
+    mock_process.stdout.readline.side_effect = _responder(
+        mock_process, {"status": "ok", "result": 42}
+    )
 
     # Execute
     resp = await channel.call("test", {"key": "val"})
@@ -51,6 +69,8 @@ async def test_ipc_call_success(mock_process):
     sent_data = json.loads(mock_process.stdin.write.call_args[0][0].decode().strip())
     assert sent_data["action"] == "test"
     assert sent_data["payload"] == {"key": "val"}
+    assert sent_data["ipc_id"]
+    assert sent_data["ipc_token"] == channel._token
 
 
 @pytest.mark.asyncio
@@ -98,13 +118,57 @@ async def test_ipc_unexpected_eof(mock_process):
 
 
 @pytest.mark.asyncio
-async def test_ipc_invalid_json(mock_process):
-    # Setup
+async def test_ipc_invalid_json_is_skipped_as_stray(mock_process):
+    """Une ligne non-JSON (plugin écrivant sur fd 1) est ignorée, la vraie
+    réponse écho arrive ensuite."""
     channel = IPCChannel(mock_process)
-    mock_process.stdout.readline.return_value = b"not a json\n"
+    good = _responder(mock_process, {"status": "ok", "result": 7})
+    calls = iter([b"not a json\n", None])
 
-    # Execute & Verify
-    with pytest.raises(IPCError, match="JSON invalide"):
+    async def _readline():
+        item = next(calls)
+        if item is None:
+            return await good()
+        return item
+
+    mock_process.stdout.readline.side_effect = _readline
+    resp = await channel.call("test", {})
+    assert resp.success is True
+    assert resp.data["result"] == 7
+
+
+@pytest.mark.asyncio
+async def test_ipc_forged_response_without_token_is_ignored(mock_process):
+    """Une réponse forgée sans ipc_id/ipc_token valide est ignorée."""
+    channel = IPCChannel(mock_process)
+    good = _responder(mock_process, {"status": "ok", "result": 9})
+    calls = iter(
+        [
+            b'{"status": "ok", "result": "FORGED", "ipc_id": "x", "ipc_token": "y"}\n',
+            None,
+        ]
+    )
+
+    async def _readline():
+        item = next(calls)
+        if item is None:
+            return await good()
+        return item
+
+    mock_process.stdout.readline.side_effect = _readline
+    resp = await channel.call("test", {})
+    assert resp.data["result"] == 9
+
+
+@pytest.mark.asyncio
+async def test_ipc_too_many_stray_lines(mock_process):
+    channel = IPCChannel(mock_process, timeout=5.0)
+
+    async def _junk():
+        return b"junk line\n"
+
+    mock_process.stdout.readline.side_effect = _junk
+    with pytest.raises(IPCError, match="parasites"):
         await channel.call("test", {})
 
 
