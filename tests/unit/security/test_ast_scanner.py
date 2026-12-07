@@ -367,25 +367,40 @@ description: Test description
 
         assert "version" in str(exc_info.value)
 
-    def test_inject_dotenv_disabled(self, validator, tmp_path):
-        """Test _inject_dotenv when disabled."""
-        # Should not raise
-        validator._inject_dotenv(None, tmp_path)
-        validator._inject_dotenv({"inject": False}, tmp_path)
+    def test_load_dotenv_values_disabled(self, validator, tmp_path):
+        """Test _load_dotenv_values when disabled."""
+        assert validator._load_dotenv_values(None, tmp_path) is None
+        assert validator._load_dotenv_values({"inject": False}, tmp_path) is None
 
-    def test_inject_dotenv_missing_file(self, validator, tmp_path):
-        """Test _inject_dotenv with missing file."""
+    def test_load_dotenv_values_missing_file(self, validator, tmp_path):
+        """Test _load_dotenv_values with missing file."""
         with pytest.raises(ManifestError) as exc_info:
-            validator._inject_dotenv({"inject": True, "env_file": ".env"}, tmp_path)
+            validator._load_dotenv_values(
+                {"inject": True, "env_file": ".env"}, tmp_path
+            )
 
         assert "introuvable" in str(exc_info.value)
 
-    def test_inject_dotenv_path_traversal(self, validator, tmp_path):
-        """Test _inject_dotenv blocks path traversal."""
+    def test_load_dotenv_values_path_traversal(self, validator, tmp_path):
+        """Test _load_dotenv_values blocks path traversal."""
         with pytest.raises(ManifestError) as exc_info:
-            validator._inject_dotenv({"inject": True, "env_file": "../.env"}, tmp_path)
+            validator._load_dotenv_values(
+                {"inject": True, "env_file": "../.env"}, tmp_path
+            )
 
         assert "traversal" in str(exc_info.value)
+
+    def test_dotenv_does_not_pollute_os_environ(self, validator, tmp_path, monkeypatch):
+        """Le .env du plugin ne doit PAS fuiter dans os.environ du kernel."""
+        import os
+
+        (tmp_path / ".env").write_text("PLUGIN_ONLY_SECRET=shh\n")
+        monkeypatch.delenv("PLUGIN_ONLY_SECRET", raising=False)
+
+        vals = validator._load_dotenv_values({"inject": True}, tmp_path)
+
+        assert vals == {"PLUGIN_ONLY_SECRET": "shh"}
+        assert "PLUGIN_ONLY_SECRET" not in os.environ
 
     def test_yaml_import_error(self, validator, tmp_path):
         """Test _yaml raises error when pyyaml not installed.
