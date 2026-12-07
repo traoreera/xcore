@@ -41,7 +41,9 @@ class TestPermissionMiddleware:
         perms = MagicMock()
         mw = PermissionMiddleware(perms)
         next_call = AsyncMock(return_value={"status": "ok"})
-        await mw("plugin", "action", {}, next_call, MagicMock(), resource="custom_resource")
+        await mw(
+            "plugin", "action", {}, next_call, MagicMock(), resource="custom_resource"
+        )
         perms.check.assert_called_once_with("plugin", "custom_resource", "execute")
 
 
@@ -86,7 +88,9 @@ class TestAuthResolverMiddleware:
         )
         mw = AuthResolverMiddleware()
         next_call = AsyncMock(return_value={"status": "ok"})
-        await mw("plugin", "action", {}, next_call, MagicMock(), principal={"sub": "u1"})
+        await mw(
+            "plugin", "action", {}, next_call, MagicMock(), principal={"sub": "u1"}
+        )
 
         backend.decode_token.assert_not_called()
         assert next_call.call_args.kwargs["principal"] == {"sub": "u1"}
@@ -350,9 +354,7 @@ class TestActionPermissionMiddleware:
         handler.get_action_permission_groups.return_value = [["admin:*"]]
         mw = ActionPermissionMiddleware()
         next_call = AsyncMock()
-        result = await mw(
-            "chat", "team_report", {}, next_call, handler, principal=None
-        )
+        result = await mw("chat", "team_report", {}, next_call, handler, principal=None)
 
         assert result["status"] == "error"
         assert result["code"] == "action_permission_denied"
@@ -402,7 +404,8 @@ class TestActionPermissionMiddleware:
     @pytest.mark.asyncio
     async def test_handler_without_get_action_permission_groups_passes_through(self):
         """Rétrocompatible avec un handler qui n'expose pas get_action_permission_groups
-        (ex: un LifecycleManager d'une version xcore antérieure à cette fonctionnalité)."""
+        (ex: un LifecycleManager d'une version xcore antérieure à cette fonctionnalité).
+        """
         from xcore.kernel.middlewares.action_permissions import (
             ActionPermissionMiddleware,
         )
@@ -411,9 +414,7 @@ class TestActionPermissionMiddleware:
         handler.get_action_permissions.return_value = []
         mw = ActionPermissionMiddleware()
         next_call = AsyncMock(return_value={"status": "ok"})
-        result = await mw(
-            "plugin", "action", {}, next_call, handler, principal=None
-        )
+        result = await mw("plugin", "action", {}, next_call, handler, principal=None)
 
         assert result == {"status": "ok"}
 
@@ -464,3 +465,50 @@ class TestMiddlewareRegistry:
         reg.register("mw", lambda ctx: calls.append("second") or MagicMock())
         reg.create_pipeline(["mw"], {}, lambda: None)
         assert "second" in calls
+
+
+class TestRetryMiddlewareTransientOnly:
+    """Seuls les codes transitoires sont retentés — un code métier peut
+    cacher des effets de bord déjà produits (retry = doublon)."""
+
+    def _mw(self, max_attempts=3):
+        from xcore.kernel.middlewares.retry import RetryMiddleware
+
+        manifest = MagicMock()
+        manifest.runtime.retry.max_attempts = max_attempts
+        manifest.runtime.retry.backoff_seconds = 0
+        handler = MagicMock()
+        handler.manifest = manifest
+        return RetryMiddleware(), handler
+
+    @pytest.mark.asyncio
+    async def test_business_error_code_not_retried(self):
+        mw, handler = self._mw()
+        next_call = AsyncMock(
+            return_value={"status": "error", "code": "exception", "msg": "boom"}
+        )
+        result = await mw("p", "a", {}, next_call, handler)
+        assert next_call.await_count == 1
+        assert result["code"] == "exception"
+
+    @pytest.mark.asyncio
+    async def test_timeout_code_is_retried(self):
+        mw, handler = self._mw()
+        ok = {"status": "ok", "result": "fine"}
+        next_call = AsyncMock(
+            side_effect=[
+                {"status": "error", "code": "timeout", "msg": "slow"},
+                ok,
+            ]
+        )
+        result = await mw("p", "a", {}, next_call, handler)
+        assert next_call.await_count == 2
+        assert result["status"] == "ok"
+
+    @pytest.mark.asyncio
+    async def test_raised_exception_still_retried(self):
+        mw, handler = self._mw()
+        next_call = AsyncMock(side_effect=[RuntimeError("infra"), {"status": "ok"}])
+        result = await mw("p", "a", {}, next_call, handler)
+        assert next_call.await_count == 2
+        assert result["status"] == "ok"

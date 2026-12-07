@@ -12,6 +12,12 @@ from .middleware import Middleware
 
 logger = get_logger("xcore.runtime.middleware.retry")
 
+# Codes d'erreur "transitoires" remontés par le plugin : seule une panne
+# passagère justifie une nouvelle tentative. Un code métier ("exception",
+# "payment_failed"…) peut cacher des effets de bord déjà produits —
+# retenter dupliquerait l'opération.
+_RETRYABLE_CODES = frozenset({"timeout"})
+
 
 class RetryMiddleware(Middleware):
     """
@@ -45,9 +51,9 @@ class RetryMiddleware(Middleware):
                 if (
                     isinstance(result, dict)
                     and result.get("status") == "error"
-                    and result.get("code") == "exception"
+                    and result.get("code") in _RETRYABLE_CODES
                 ):
-                    raise Exception(result.get("msg", "Unknown error"))
+                    raise Exception(result.get("msg", "Transient error"))
 
                 return result
 
