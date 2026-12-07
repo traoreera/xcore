@@ -83,12 +83,17 @@ def _looks_like_module(name: str) -> bool:
     return bool(_MODULE_NAME_RE.match(name))
 
 
-def _resolve_env(value: str) -> str:
+def _resolve_env(value: str, dotenv_vals: dict | None = None) -> str:
     m = _ENV_VAR_RE.match(str(value))
     if not m:
         return str(value)
     var = m.group(1)
+    # L'environnement du kernel prime ; le .env du plugin ne sert que de
+    # fallback — comme load_dotenv(override=False) le faisait via os.environ,
+    # mais sans polluer l'environnement global du process.
     resolved = os.environ.get(var)
+    if resolved is None and dotenv_vals:
+        resolved = dotenv_vals.get(var)
     if resolved is None:
         raise ManifestError(
             f"Variable d'environnement '{var}' absente de l'environnement."
@@ -126,8 +131,10 @@ class ManifestValidator:
                 f"Valeurs : {[m.value for m in ExecutionMode]}"
             ) from e
 
-        self._inject_dotenv(raw.get("envconfiguration"), plugin_dir)
-        resolved_env = {k: _resolve_env(v) for k, v in raw.get("env", {}).items()}
+        dotenv_vals = self._load_dotenv_values(raw.get("envconfiguration"), plugin_dir)
+        resolved_env = {
+            k: _resolve_env(v, dotenv_vals) for k, v in raw.get("env", {}).items()
+        }
 
         requires_raw = raw.get("requires", []) or []
         if not isinstance(requires_raw, list):
@@ -170,9 +177,15 @@ class ManifestValidator:
             return json.load(f)
 
     @staticmethod
-    def _inject_dotenv(cfg: dict | None, plugin_dir: Path) -> None:
+    def _load_dotenv_values(cfg: dict | None, plugin_dir: Path) -> dict | None:
+        """
+        Lit le .env du plugin SANS l'injecter dans os.environ : autrefois
+        load_dotenv() y écrivait, rendant les variables du plugin visibles
+        par le ${VAR} des autres plugins (pollution cross-plugin).
+        Retourne le mapping ou None si la feature n'est pas activée.
+        """
         if not cfg or not cfg.get("inject", False):
-            return
+            return None
         env_file = cfg.get("env_file", ".env")
         env_path = (plugin_dir / env_file).resolve()
         if not env_path.is_relative_to(plugin_dir.resolve()):
@@ -182,11 +195,10 @@ class ManifestValidator:
                 f"envconfiguration.inject=true mais '{env_path}' introuvable."
             )
         try:
-            from dotenv import load_dotenv
-
-            load_dotenv(dotenv_path=env_path, override=False)
+            from dotenv import dotenv_values
         except ImportError as e:
             raise ManifestError("python-dotenv non installé") from e
+        return {k: v for k, v in dotenv_values(env_path).items() if v is not None}
 
 
 def _build_manifest(raw, mode, resolved_env, requires, plugin_dir):
