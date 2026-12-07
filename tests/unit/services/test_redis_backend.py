@@ -1,13 +1,14 @@
-
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 import json
 from xcore.services.cache.backends.redis import RedisCacheBackend
 
+
 class TestRedisCacheBackend:
     @pytest.fixture
     def cfg(self):
         from types import SimpleNamespace
+
         return SimpleNamespace(url="redis://localhost:6379", ttl=60)
 
     @pytest.fixture
@@ -22,7 +23,9 @@ class TestRedisCacheBackend:
 
             await backend.connect()
 
-            mock_from_url.assert_called_once_with("redis://localhost:6379", decode_responses=True)
+            mock_from_url.assert_called_once_with(
+                "redis://localhost:6379", decode_responses=True
+            )
             mock_client.ping.assert_called_once()
             assert backend._client == mock_client
 
@@ -133,8 +136,9 @@ class TestRedisCacheBackend:
         mock_client = AsyncMock()
         backend._client = mock_client
 
-        mock_client.keys.return_value = ["a", "b"]
+        mock_client.scan = AsyncMock(side_effect=[(0, ["a", "b"])])
         assert await backend.keys() == ["a", "b"]
+        mock_client.keys.assert_not_called()  # KEYS * bloquant — SCAN requis
 
         mock_client.ttl.return_value = 45
         assert await backend.ttl("k") == 45.0
@@ -144,6 +148,14 @@ class TestRedisCacheBackend:
 
         mock_client.ping.return_value = True
         assert await backend.ping() is True
+
+    @pytest.mark.asyncio
+    async def test_keys_paginates_scan(self, backend):
+        mock_client = AsyncMock()
+        backend._client = mock_client
+        mock_client.scan = AsyncMock(side_effect=[(17, ["a"]), (0, ["b", "c"])])
+        assert await backend.keys("x*") == ["a", "b", "c"]
+        assert mock_client.scan.await_count == 2
 
     def test_stats(self, backend):
         s = backend.stats()

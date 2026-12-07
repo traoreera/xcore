@@ -107,7 +107,18 @@ class RedisCacheBackend:
                 break
 
     async def keys(self, pattern: str | None = None) -> list[str]:
-        return await self._client.keys(pattern or "*")
+        # SCAN itératif : KEYS * bloque le serveur Redis le temps du scan
+        # complet — dangereux sur un gros dataset en production.
+        pattern = pattern or "*"
+        found: list[str] = []
+        cursor = 0
+        while True:
+            cursor, batch = await self._client.scan(
+                cursor=cursor, match=pattern, count=500
+            )
+            found.extend(batch)
+            if cursor == 0:
+                return found
 
     async def ttl(self, key: str) -> float | None:
         val = await self._client.ttl(key)
