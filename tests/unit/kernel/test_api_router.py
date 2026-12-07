@@ -291,6 +291,71 @@ class TestRouterEndpoints:
         assert resp.status_code == 200
 
 
+# ── Admin key scoping ─────────────────────────────────────────────────────────
+
+
+class TestAdminKeyScoping:
+    """app.admin_key : les routes mutantes exigent une clé dédiée."""
+
+    def _make_admin_app(self):
+        supervisor = MagicMock()
+        supervisor.enable = AsyncMock()
+        supervisor.disable = AsyncMock()
+        supervisor.reload = AsyncMock()
+        supervisor.load = AsyncMock()
+        supervisor.unload = AsyncMock()
+        supervisor.call = AsyncMock(return_value={"status": "ok"})
+        supervisor.status = MagicMock(return_value={"plugins": []})
+        app, _ = _make_app(supervisor, admin_key=b"admin-secret")
+        return TestClient(app, raise_server_exceptions=False), supervisor
+
+    def test_admin_routes_reject_regular_key(self):
+        client, _ = self._make_admin_app()
+        for method, path in [
+            ("post", "/ipc/p/enable"),
+            ("post", "/ipc/p/disable"),
+            ("post", "/ipc/p/reload"),
+            ("post", "/ipc/p/load"),
+            ("delete", "/ipc/p/unload"),
+        ]:
+            resp = getattr(client, method)(
+                path, headers={"X-Plugin-Key": "test-secret"}
+            )
+            assert resp.status_code == 401, f"{method} {path}"
+
+    def test_admin_routes_accept_admin_key(self):
+        client, supervisor = self._make_admin_app()
+        resp = client.post("/ipc/p/enable", headers={"X-Plugin-Key": "admin-secret"})
+        assert resp.status_code == 200
+        supervisor.enable.assert_awaited_once_with("p")
+
+    def test_call_route_still_accepts_regular_key(self):
+        client, _ = self._make_admin_app()
+        resp = client.post(
+            "/ipc/p/ping",
+            json={"payload": {}},
+            headers={"X-Plugin-Key": "test-secret"},
+        )
+        assert resp.status_code == 200
+
+    def test_admin_key_rejected_on_call_route(self):
+        client, _ = self._make_admin_app()
+        resp = client.post(
+            "/ipc/p/ping",
+            json={"payload": {}},
+            headers={"X-Plugin-Key": "admin-secret"},
+        )
+        assert resp.status_code == 401
+
+    def test_no_admin_key_keeps_legacy_behavior(self):
+        supervisor = MagicMock()
+        supervisor.enable = AsyncMock()
+        app, _ = _make_app(supervisor)
+        client = TestClient(app, raise_server_exceptions=False)
+        resp = client.post("/ipc/p/enable", headers={"X-Plugin-Key": "test-secret"})
+        assert resp.status_code == 200
+
+
 # ── Models ────────────────────────────────────────────────────────────────────
 
 

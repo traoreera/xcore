@@ -77,6 +77,7 @@ def build_router(
     secret_key: bytes,
     server_key: bytes,
     server_key_iterations: int = 100000,
+    admin_key: bytes | str | None = None,
     prefix: str = "",
     tags: list[str] | None = None,
     metrics_registry: MetricsRegistry | None = None,
@@ -85,17 +86,23 @@ def build_router(
 ) -> APIRouter:
     """
     Build the router by capturing the supervisor.
+
+    admin_key : clé dédiée aux routes d'administration (enable/disable/
+    reload/load/unload). Si absente, ces routes acceptent secret_key
+    comme avant — la séparation est opt-in via app.admin_key.
     """
 
     tags = tags or []
 
     # On hash une seule fois au démarrage
     stored_hash = _hash_key(secret_key, server_key, server_key_iterations)
+    stored_admin_hash = (
+        _hash_key(admin_key, server_key, server_key_iterations)
+        if admin_key is not None
+        else None
+    )
 
-    async def verify_api_key(
-        api_key: str | None = Security(_api_key_header),
-    ) -> None:
-
+    def _check_key(api_key: str | None, expected_hash: bytes) -> None:
         if api_key is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -105,16 +112,27 @@ def build_router(
         incoming_hash = _hash_key(api_key, server_key, server_key_iterations)
 
         # Comparaison sécurisée anti timing attack
-        if not hmac.compare_digest(incoming_hash, stored_hash):
+        if not hmac.compare_digest(incoming_hash, expected_hash):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized",
             )
 
+    async def verify_api_key(
+        api_key: str | None = Security(_api_key_header),
+    ) -> None:
+        _check_key(api_key, stored_hash)
+
+    async def verify_admin_key(
+        api_key: str | None = Security(_api_key_header),
+    ) -> None:
+        # Sans admin_key configurée, les routes admin gardent l'exigence
+        # historique (secret_key) — rétrocompatibilité.
+        _check_key(api_key, stored_admin_hash or stored_hash)
+
     router = APIRouter(
         prefix=f"{prefix}/ipc",
         tags=tags,
-        dependencies=[Depends(verify_api_key)],
         **kwargs,
     )
 
@@ -128,7 +146,7 @@ def build_router(
     # "/{plugin_name}/enable" correspondrait sinon toujours à call_plugin()
     # en premier (action="enable"), qui échoue faute de corps CallRequest.
 
-    @router.get("/registry")
+    @router.get("/registry", dependencies=[Depends(verify_api_key)])
     async def plugins_registry() -> dict[str, Any]:
         """
         Table de vérité complète : tous les plugins présents sur disque, avec
@@ -137,12 +155,12 @@ def build_router(
         """
         return {"plugins": supervisor.registry_table()}
 
-    @router.post("/{plugin_name}/enable")
+    @router.post("/{plugin_name}/enable", dependencies=[Depends(verify_admin_key)])
     async def enable_plugin(plugin_name: str) -> dict[str, str]:
         await supervisor.enable(plugin_name)
         return {"status": "ok", "msg": f"Plugin '{plugin_name}' enabled"}
 
-    @router.post("/{plugin_name}/disable")
+    @router.post("/{plugin_name}/disable", dependencies=[Depends(verify_admin_key)])
     async def disable_plugin(
         plugin_name: str, body: DisableRequest | None = None
     ) -> dict[str, str]:
@@ -150,12 +168,12 @@ def build_router(
         await supervisor.disable(plugin_name, reason=reason)
         return {"status": "ok", "msg": f"Plugin '{plugin_name}' disabled"}
 
-    @router.post("/{plugin_name}/reload")
+    @router.post("/{plugin_name}/reload", dependencies=[Depends(verify_admin_key)])
     async def reload_plugin(plugin_name: str) -> dict[str, str]:
         await supervisor.reload(plugin_name)
         return {"status": "ok", "msg": f"Plugin '{plugin_name}' reloaded"}
 
-    @router.post("/{plugin_name}/load")
+    @router.post("/{plugin_name}/load", dependencies=[Depends(verify_admin_key)])
     async def load_plugin(plugin_name: str) -> dict[str, str]:
         await supervisor.load(plugin_name)
         return {"status": "ok", "msg": f"Plugin '{plugin_name}' loaded"}
@@ -163,6 +181,7 @@ def build_router(
     @router.post(
         "/{plugin_name}/{action}",
         response_model=CallResponse,
+        dependencies=[Depends(verify_api_key)],
     )
     async def call_plugin(
         plugin_name: str,
@@ -217,11 +236,11 @@ def build_router(
             result=result,
         )
 
-    @router.get("/status")
+    @router.get("/status", dependencies=[Depends(verify_api_key)])
     async def plugins_status() -> dict[str, Any]:
         return supervisor.status()
 
-    @router.get("/audit")
+    @router.get("/audit", dependencies=[Depends(verify_api_key)])
     async def ipc_audit(
         plugin: Optional[str] = None, limit: int = 100
     ) -> dict[str, Any]:
@@ -231,7 +250,7 @@ def build_router(
             "stats": supervisor.ipc_stats(),
         }
 
-    @router.get("/events")
+    @router.get("/events", dependencies=[Depends(verify_api_key)])
     async def events_activity(
         event: Optional[str] = None, limit: int = 100
     ) -> dict[str, Any]:
@@ -241,18 +260,18 @@ def build_router(
             "hooks": supervisor.hooks_activity(event, limit),
         }
 
-    @router.delete("/{plugin_name}/unload")
+    @router.delete("/{plugin_name}/unload", dependencies=[Depends(verify_admin_key)])
     async def unload_plugin(plugin_name: str) -> dict[str, str]:
         await supervisor.unload(plugin_name)
         return {"status": "ok", "msg": f"Plugin '{plugin_name}' unloaded"}
 
-    @router.get("/health")
+    @router.get("/health", dependencies=[Depends(verify_api_key)])
     async def health_check() -> dict:
         if health_checker is None:
             return {"status": "healthy", "checks": {}}
         return await health_checker.run_all()
 
-    @router.get("/metrics")
+    @router.get("/metrics", dependencies=[Depends(verify_api_key)])
     async def metrics_snapshot() -> dict:
         if metrics_registry is None:
             return {}

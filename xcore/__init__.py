@@ -451,6 +451,7 @@ class Xcore:
             supervisor=self.plugins,
             secret_key=self._config.app.secret_key,
             server_key=self._config.app.server_key,
+            admin_key=self._config.app.admin_key,
             prefix=self._config.app.plugin_prefix,
             health_checker=self.health,
             metrics_registry=self.metrics,

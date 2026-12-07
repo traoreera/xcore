@@ -94,6 +94,9 @@ class AppConfig:
     plugin_tags: list[str] = field(default_factory=list)
     server_key: bytes | str = b"change-me-in-production"
     server_key_iterations: int = 100_000
+    # Clé dédiée aux routes IPC d'admin (enable/disable/reload/load/unload).
+    # None → ces routes acceptent secret_key (comportement historique).
+    admin_key: bytes | str | None = None
     fastapi: FastAPIConfig = field(default_factory=FastAPIConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
 

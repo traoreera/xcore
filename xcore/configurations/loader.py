@@ -271,6 +271,7 @@ class ConfigLoader:
             plugin_tags=d.get("plugin_tags", []),
             server_key=d.get("server_key", "change-me-in-production"),
             server_key_iterations=d.get("server_key_iterations", 100000),
+            admin_key=d.get("admin_key"),
             fastapi=fapi,
             server=srv,
         )
