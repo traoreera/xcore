@@ -32,6 +32,7 @@ def _make_redis_client():
     client.exists = AsyncMock(return_value=1)
     client.flushdb = AsyncMock()
     client.keys = AsyncMock(return_value=[])
+    client.scan = AsyncMock(return_value=(0, []))
     client.ttl = AsyncMock(return_value=120)
     client.aclose = AsyncMock()
     # pipeline context manager
@@ -200,7 +201,7 @@ class TestRedisCacheBackend:
     async def test_keys_no_pattern(self):
         backend = self._make_backend()
         mock_client = _make_redis_client()
-        mock_client.keys = AsyncMock(return_value=["a", "b"])
+        mock_client.scan = AsyncMock(return_value=(0, ["a", "b"]))
         backend._client = mock_client
         result = await backend.keys()
         assert result == ["a", "b"]
@@ -208,10 +209,11 @@ class TestRedisCacheBackend:
     async def test_keys_with_pattern(self):
         backend = self._make_backend()
         mock_client = _make_redis_client()
-        mock_client.keys = AsyncMock(return_value=["prefix:a"])
+        mock_client.scan = AsyncMock(return_value=(0, ["prefix:a"]))
         backend._client = mock_client
         result = await backend.keys("prefix:*")
-        mock_client.keys.assert_called_with("prefix:*")
+        assert result == ["prefix:a"]
+        assert mock_client.scan.call_args.kwargs["match"] == "prefix:*"
 
     async def test_ttl_positive(self):
         backend = self._make_backend()
