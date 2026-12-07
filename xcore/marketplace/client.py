@@ -60,6 +60,7 @@ class MarketplaceClient:
     def __init__(self, config) -> None:
         raw_mkt = config.raw.get("marketplace", {})
         self._base_url = raw_mkt.get("url", DEFAULT_URL).rstrip("/")
+        self._check_base_url_scheme()
         self._api_key = raw_mkt.get("api_key", "")
         self._timeout = raw_mkt.get("timeout", DEFAULT_TIMEOUT)
         self._cache_ttl = raw_mkt.get("cache_ttl", 300)
@@ -103,6 +104,29 @@ class MarketplaceClient:
         return await self._post(f"/plugins/{name}/rate", {"score": score})
 
     # ── HTTP ──────────────────────────────────────────────────
+
+    def _check_base_url_scheme(self) -> None:
+        """https obligatoire : la clé API part en Bearer, http l'expose.
+
+        http reste toléré pour loopback (marketplace auto-hébergé local).
+        """
+        parsed = urlparse(self._base_url)
+        if parsed.scheme == "https":
+            return
+        if parsed.scheme == "http" and parsed.hostname in (
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        ):
+            logger.warning(
+                "marketplace en http sur loopback",
+                url=self._base_url,
+            )
+            return
+        raise MarketplaceError(
+            f"marketplace.url doit être en https "
+            f"(http toléré uniquement sur localhost), reçu : {self._base_url!r}"
+        )
 
     async def _get(self, path: str, cache_key: str | None = None) -> Any:
         import asyncio

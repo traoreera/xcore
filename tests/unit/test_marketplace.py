@@ -36,7 +36,14 @@ def _make_client(tmp_path, **overrides):
 
 def _make_simple_client(tmp_path, api_key="test-key"):
     class _Cfg:
-        raw = {"marketplace": {"url": "https://mp.example.com", "api_key": api_key, "timeout": 5, "cache_ttl": 60}}
+        raw = {
+            "marketplace": {
+                "url": "https://mp.example.com",
+                "api_key": api_key,
+                "timeout": 5,
+                "cache_ttl": 60,
+            }
+        }
 
     with patch.object(Path, "mkdir"):
         with patch.object(Path, "chmod"):
@@ -56,6 +63,26 @@ class TestMarketplaceClientInit:
             with patch.object(Path, "chmod"):
                 client = MarketplaceClient(_Cfg())
         assert "xcore.dev" in client._base_url
+
+    def test_init_rejects_plain_http(self, tmp_path):
+        """http:// exposerait la clé API en clair — refusé hors loopback."""
+
+        class _Cfg:
+            raw = {"marketplace": {"url": "http://marketplace.example.com"}}
+
+        with patch.object(Path, "mkdir"):
+            with patch.object(Path, "chmod"):
+                with pytest.raises(MarketplaceError, match="https"):
+                    MarketplaceClient(_Cfg())
+
+    def test_init_allows_http_on_loopback(self, tmp_path):
+        class _Cfg:
+            raw = {"marketplace": {"url": "http://localhost:8080"}}
+
+        with patch.object(Path, "mkdir"):
+            with patch.object(Path, "chmod"):
+                client = MarketplaceClient(_Cfg())
+        assert client._base_url == "http://localhost:8080"
 
 
 class TestHashKey:
@@ -78,13 +105,18 @@ class TestHashKey:
 
     def test_http_get_url_error(self, tmp_path):
         client = _make_simple_client(tmp_path)
-        with patch("xcore.marketplace.client.urlopen", side_effect=URLError("connection refused")):
+        with patch(
+            "xcore.marketplace.client.urlopen",
+            side_effect=URLError("connection refused"),
+        ):
             with pytest.raises(MarketplaceError, match="Connection"):
                 client._http_get("https://mp.example.com/plugins")
 
     def test_http_get_generic_error(self, tmp_path):
         client = _make_simple_client(tmp_path)
-        with patch("xcore.marketplace.client.urlopen", side_effect=RuntimeError("boom")):
+        with patch(
+            "xcore.marketplace.client.urlopen", side_effect=RuntimeError("boom")
+        ):
             with pytest.raises(MarketplaceError, match="Network"):
                 client._http_get("https://mp.example.com/plugins")
 
@@ -118,7 +150,9 @@ class TestHashKey:
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.read.return_value = json.dumps({"status": "ok"}).encode()
         with patch("xcore.marketplace.client.urlopen", return_value=mock_resp):
-            result = client._http_post("https://mp.example.com/plugins/x/rate", {"score": 5})
+            result = client._http_post(
+                "https://mp.example.com/plugins/x/rate", {"score": 5}
+            )
         assert result["status"] == "ok"
 
 
@@ -213,6 +247,7 @@ class TestCache:
         (tmp_path / "a.json").write_text("{}")
         (tmp_path / "b.json").write_text("{}")
         import xcore.marketplace.client as mkt_module
+
         original_cache_dir = mkt_module.CACHE_DIR
         mkt_module.CACHE_DIR = tmp_path
         try:
@@ -254,7 +289,9 @@ class TestPublicAPI:
     @pytest.mark.asyncio
     async def test_trending(self, tmp_path):
         client = _make_simple_client(tmp_path)
-        with patch.object(client, "_get", return_value=[{"name": "popular"}]) as mock_get:
+        with patch.object(
+            client, "_get", return_value=[{"name": "popular"}]
+        ) as mock_get:
             result = await client.trending(limit=5)
         assert len(result) == 1
 
@@ -268,6 +305,8 @@ class TestPublicAPI:
     @pytest.mark.asyncio
     async def test_get_versions(self, tmp_path):
         client = _make_simple_client(tmp_path)
-        with patch.object(client, "_get", return_value=[{"version": "1.0"}]) as mock_get:
+        with patch.object(
+            client, "_get", return_value=[{"version": "1.0"}]
+        ) as mock_get:
             result = await client.get_versions("auth")
         assert result[0]["version"] == "1.0"
