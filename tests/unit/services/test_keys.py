@@ -92,6 +92,30 @@ class TestDerivation:
         finally:
             _current_tenant_id.reset(token)
 
+    async def test_explicit_tenant_must_match_authenticated_principal(self):
+        from xcore.kernel.api.auth import _current_principal
+
+        keys = await make()
+        token = _current_principal.set({"sub": "user-1", "tenant": "acme"})
+        try:
+            with pytest.raises(KeyServiceError, match="principal authentifié"):
+                keys.data_key("beta", "p")
+            assert keys.data_key("acme", "p").tenant_id == "acme"
+            assert keys.data_key(purpose="p").tenant_id == "acme"
+        finally:
+            _current_principal.reset(token)
+
+    async def test_invalid_principal_tenant_is_rejected(self):
+        from xcore.kernel.api.auth import _current_principal
+
+        keys = await make()
+        token = _current_principal.set({"sub": "user-1", "tenant": "bad tenant"})
+        try:
+            with pytest.raises(KeyServiceError, match="claim tenant invalide"):
+                keys.data_key("bad tenant", "p")
+        finally:
+            _current_principal.reset(token)
+
     async def test_key_never_appears_in_repr(self):
         key = (await make()).data_key("acme", "p")
         assert key.key.hex() not in repr(key) and "key=" not in repr(key)

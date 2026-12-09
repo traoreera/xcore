@@ -171,6 +171,8 @@ class TestDBTenantIsolation:
             def execute(self, query, params=None):
                 sql = str(query)
                 calls.append((sql, params))
+                if "pg_namespace" in sql:
+                    return _Result(True)
                 if "set_config" in sql:
                     self._search_path = params["sp"]
                     return _Result(None)
@@ -219,7 +221,7 @@ class TestDBTenantIsolation:
 
         set_calls = [(sql, p) for sql, p in calls if "set_config" in sql]
         assert set_calls, "le search_path du tenant n'a pas été posé"
-        assert set_calls[0][1] == {"sp": '"acme", public'}
+        assert set_calls[0][1] == {"sp": '"acme"'}
         # le tenant n'est jamais interpolé dans le SQL : valeur liée uniquement
         assert "acme" not in set_calls[0][0]
 
@@ -239,7 +241,7 @@ class TestDBTenantIsolation:
         await TenantAwareDB(db, "beta").execute("SELECT 1")
 
         values = [p["sp"] for sql, p in calls if "set_config" in sql]
-        assert values == ['"acme", public', '"beta", public']
+        assert values == ['"acme"', '"beta"']
 
 
 # ─────────────────────────────────────────────────────────────

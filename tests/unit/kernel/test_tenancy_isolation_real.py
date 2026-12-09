@@ -8,6 +8,7 @@ Les tests PostgreSQL sont ignorés sauf si ``XCORE_TEST_PG_URL`` est défini
 from __future__ import annotations
 
 import os
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -33,6 +34,7 @@ async def pg_adapter():
     adapter = AsyncSQLAdapter("pg", DatabaseConfig(url=PG_URL))
     await adapter.connect()
     async with adapter.engine.begin() as conn:
+        await conn.execute(text('DROP SCHEMA IF EXISTS "xcore_missing" CASCADE'))
         for schema in ("acme", "beta"):
             await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
             await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
@@ -92,6 +94,27 @@ async def test_pg_search_path_survit_a_un_commit_intermediaire(pg_adapter):
         await sess.commit()
         rows = (await sess.execute(text("SELECT owner FROM invoices"))).fetchall()
         assert [r[0] for r in rows] == ["acme-row"]
+        search_path = (
+            await sess.execute(text("SELECT current_setting('search_path')"))
+        ).scalar()
+        assert search_path == '"acme"'
+
+
+@needs_pg
+async def test_pg_absence_de_schema_ne_retombe_pas_sur_public(pg_adapter):
+    with pytest.raises(RuntimeError, match="schéma tenant"):
+        await _owners(TenantAwareDB(pg_adapter, "xcore_missing"))
+
+
+@needs_pg
+async def test_pg_table_absente_du_tenant_ne_retombe_pas_sur_public(pg_adapter):
+    from sqlalchemy import text
+
+    async with pg_adapter.engine.begin() as conn:
+        await conn.execute(text('DROP TABLE "acme".invoices'))
+
+    with pytest.raises(Exception):
+        await _owners(TenantAwareDB(pg_adapter, "acme"))
 
 
 @needs_pg
@@ -131,14 +154,14 @@ async def test_tenant_invalide_refuse_par_db_cache_scheduler(bad):
         TenantAwareScheduler(object(), bad).get_jobs()
 
 
-async def test_sqlite_set_search_path_ignore_proprement(tmp_path):
+async def test_sqlite_tenant_isolation_fails_closed(tmp_path):
     adapter = AsyncSQLAdapter(
         "lite", DatabaseConfig(url=f"sqlite+aiosqlite:///{tmp_path}/t.db")
     )
     await adapter.connect()
     try:
-        res = await TenantAwareDB(adapter, "acme").execute("SELECT 1")
-        assert res.scalar() == 1
+        with pytest.raises(RuntimeError, match="PostgreSQL"):
+            await TenantAwareDB(adapter, "acme").execute("SELECT 1")
     finally:
         await adapter.disconnect()
 
@@ -271,11 +294,15 @@ def test_middleware_400_si_tenant_invalide(bad):
     assert resp.json()["error"] == "invalid_tenant"
 
 
-def test_middleware_valide_absent_et_desactive():
-    assert _client(enabled=True).get("/t", headers={"X-Tenant-ID": "acme"}).json() == {
-        "tenant": "acme"
-    }
-    assert _client(enabled=True).get("/t").json() == {"tenant": "default"}
+def test_middleware_tenant_requiert_claim_et_disabled_reste_compatible():
+    with patch(
+        "xcore.kernel.tenancy.middleware.resolve_principal_from_request",
+        new=AsyncMock(return_value={"sub": "user-1", "tenant": "acme"}),
+    ):
+        assert _client(enabled=True).get(
+            "/t", headers={"X-Tenant-ID": "acme"}
+        ).json() == {"tenant": "acme"}
+    assert _client(enabled=True).get("/t").status_code == 401
     # tenancy désactivée : aucun contrôle, comportement inchangé
     assert _client(enabled=False).get("/t", headers={"X-Tenant-ID": "a b"}).json() == {
         "tenant": "default"

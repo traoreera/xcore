@@ -29,7 +29,8 @@ from ..observability import get_logger
 logger = get_logger("xcore.tenancy.services")
 
 # Tenant actif pour la tâche asyncio courante.
-# Initialisé à "default". Mis à jour par supervisor._dispatch à chaque requête.
+# Initialisé à "default", puis posé par TenantMiddleware (HTTP) ou
+# PluginSupervisor._dispatch (appel IPC).
 _current_tenant_id: ContextVar[str] = ContextVar("xcore_tenant_id", default="default")
 
 # Tenant ID valide : lettres, chiffres, tirets, underscores uniquement, 63 octets
@@ -44,6 +45,9 @@ _VALID_TENANT = re.compile(r"[a-zA-Z0-9_-]{1,63}")
 # clés de tous les tenants.
 _SET_SEARCH_PATH_SQL = "SELECT set_config('search_path', :sp, true)"
 _CURRENT_SEARCH_PATH_SQL = "SELECT current_setting('search_path')"
+_TENANT_SCHEMA_EXISTS_SQL = (
+    "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = :schema)"
+)
 
 # Schémas système PostgreSQL : jamais un tenant (pg_* est réservé, `public` est
 # le schéma partagé que l'isolation est censée masquer).
@@ -164,9 +168,6 @@ class TenantAwareCache:
             return self._cache.stats()
         return {"backend": "tenant_aware_cache", "tenant": self._tenant}
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._cache, name)
-
 
 async def _maybe_await(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
@@ -196,6 +197,55 @@ def _as_statement(query: Any) -> Any:
     return query
 
 
+class _TenantAwareSession:
+    """Expose les opérations ORM usuelles sans révéler connexion ni engine."""
+
+    __slots__ = ("__session",)
+
+    _ALLOWED = frozenset(
+        {
+            "add",
+            "add_all",
+            "begin",
+            "begin_nested",
+            "close",
+            "commit",
+            "delete",
+            "dirty",
+            "execute",
+            "expire",
+            "expire_all",
+            "expunge",
+            "expunge_all",
+            "flush",
+            "get",
+            "get_one",
+            "get_nested_transaction",
+            "get_transaction",
+            "identity_map",
+            "in_nested_transaction",
+            "in_transaction",
+            "is_active",
+            "is_modified",
+            "merge",
+            "new",
+            "no_autoflush",
+            "refresh",
+            "rollback",
+            "scalar",
+            "scalars",
+        }
+    )
+
+    def __init__(self, session: Any) -> None:
+        self.__session = session
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in self._ALLOWED:
+            raise AttributeError(f"session tenant-aware n'expose pas {name!r}.")
+        return getattr(self.__session, name)
+
+
 class TenantAwareDB:
     """
     Wrapper sur la DB qui isole par tenant via search_path PostgreSQL.
@@ -203,10 +253,8 @@ class TenantAwareDB:
     tenant_id optionnel :
       - fourni → tenant statique
       - absent  → tenant lu depuis _current_tenant_id (ContextVar)
-    Le search_path est posé par transaction avec un identifiant validé et cité
-    (voir `_set_tenant_schema`). Pour MySQL, SQLite ou MongoDB il est ignoré.
-    Le schéma du tenant doit déjà exister ; sinon PostgreSQL retombe sur `public`.
-    Attention : `.engine` et `__getattr__` exposent la DB brute, non isolée.
+    Le search_path est posé par transaction après vérification du schéma tenant.
+    Seul PostgreSQL est pris en charge; les autres dialectes échouent explicitement.
     """
 
     def __init__(self, db: Any, tenant_id: str | None = None) -> None:
@@ -232,19 +280,26 @@ class TenantAwareDB:
           Un listener `after_begin` le pose au début de CHAQUE transaction
           de la session (autobegin, `begin()` du plugin, après `commit()`), sans
           exécuter de SQL à l'entrée (sinon `session.begin()` échouerait).
-        - PostgreSQL uniquement. Les autres dialectes (SQLite, MySQL) et les
-          adapters non SQL (MongoDB) sont ignorés. Une erreur sur PostgreSQL
-          est propagée : une isolation qui échoue ne doit jamais être silencieuse.
+        - PostgreSQL uniquement. Tout dialecte ou adapter non pris en charge
+          est refusé : l'isolation ne doit jamais être silencieusement ignorée.
         """
         tenant = _validate_tenant(self._tenant)
         get_bind = getattr(sess, "get_bind", None)
-        if get_bind is None or get_bind().dialect.name != "postgresql":
-            logger.debug("tenant search_path skipped, not postgresql", tenant=tenant)
-            return
+        if not callable(get_bind):
+            raise RuntimeError(
+                "isolation tenant impossible : l'adapter DB n'expose pas de dialecte SQL."
+            )
+        bind = get_bind()
+        dialect = getattr(getattr(bind, "dialect", None), "name", None)
+        if dialect != "postgresql":
+            raise RuntimeError(
+                "isolation tenant impossible : seul le dialecte PostgreSQL est pris en charge "
+                f"(reçu : {dialect or 'inconnu'})."
+            )
 
         text, event = _sqlalchemy()
 
-        params = {"sp": f'"{tenant}", public'}
+        params = {"sp": f'"{tenant}"'}
 
         # Aucune requête ici : exécuter du SQL à l'entrée déclencherait
         # l'autobegin et casserait `async with session.begin():` côté plugin
@@ -253,6 +308,13 @@ class TenantAwareDB:
         # session (autobegin, `begin()`, après commit/rollback), donc dans la
         # même transaction que les requêtes du plugin.
         def _apply_conn(connection: Any) -> None:
+            schema_exists = connection.execute(
+                text(_TENANT_SCHEMA_EXISTS_SQL), {"schema": tenant}
+            ).scalar()
+            if not schema_exists:
+                raise RuntimeError(
+                    f"isolation tenant impossible : le schéma tenant {tenant!r} est absent."
+                )
             connection.execute(text(_SET_SEARCH_PATH_SQL), params)
             # Preuve que la valeur tient : en AUTOCOMMIT (ou derrière un pooler
             # transactionnel) chaque instruction est sa propre transaction et le
@@ -281,29 +343,42 @@ class TenantAwareDB:
             await _maybe_await(conn.run_sync(_apply_conn))
 
     @contextlib.asynccontextmanager
-    async def session(self):
-        async with self._db.session() as sess:
+    async def _tenant_session(self):
+        session_factory = getattr(self._db, "session", None)
+        if not callable(session_factory):
+            raise RuntimeError(
+                "isolation tenant impossible : l'adapter DB ne fournit pas de session."
+            )
+        session_context = session_factory()
+        if not hasattr(session_context, "__aenter__"):
+            raise RuntimeError(
+                "isolation tenant impossible : seules les sessions SQL asynchrones "
+                "sont prises en charge."
+            )
+        async with session_context as sess:
             await self._set_tenant_schema(sess)
             yield sess
 
+    @contextlib.asynccontextmanager
+    async def session(self):
+        async with self._tenant_session() as sess:
+            yield _TenantAwareSession(sess)
+
     async def execute(self, query: Any, *args, **kwargs) -> Any:
-        async with self._db.session() as sess:
-            await self._set_tenant_schema(sess)
+        async with self._tenant_session() as sess:
             return await sess.execute(_as_statement(query), *args, **kwargs)
 
     async def fetch_one(self, query: Any, *args, **kwargs) -> Any:
-        async with self._db.session() as sess:
-            await self._set_tenant_schema(sess)
+        async with self._tenant_session() as sess:
             if hasattr(sess, "fetch_one"):
-                return await sess.fetch_one(query, *args, **kwargs)
+                return await _maybe_await(sess.fetch_one(query, *args, **kwargs))
             res = await sess.execute(_as_statement(query), *args, **kwargs)
             return res.mappings().first()
 
     async def fetch_all(self, query: Any, *args, **kwargs) -> list:
-        async with self._db.session() as sess:
-            await self._set_tenant_schema(sess)
+        async with self._tenant_session() as sess:
             if hasattr(sess, "fetch_all"):
-                return await sess.fetch_all(query, *args, **kwargs)
+                return await _maybe_await(sess.fetch_all(query, *args, **kwargs))
             res = await sess.execute(_as_statement(query), *args, **kwargs)
             return list(res.mappings().all())
 
@@ -324,13 +399,6 @@ class TenantAwareDB:
         if hasattr(self._db, "status"):
             return self._db.status()
         return {"backend": "tenant_aware_db", "tenant": self._tenant}
-
-    @property
-    def engine(self) -> Any:
-        return getattr(self._db, "engine", None)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._db, name)
 
 
 def _bind_tenant(func: Any, tenant: str) -> Any:
@@ -472,9 +540,6 @@ class TenantAwareScheduler:
         if hasattr(self._scheduler, "status"):
             return self._scheduler.status()
         return {"backend": "tenant_aware_scheduler", "tenant": self._tenant}
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._scheduler, name)
 
 
 def wrap_services_for_tenant(

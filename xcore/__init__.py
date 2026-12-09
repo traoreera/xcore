@@ -455,6 +455,7 @@ class Xcore:
             prefix=self._config.app.plugin_prefix,
             health_checker=self.health,
             metrics_registry=self.metrics,
+            tenancy_enabled=self._config.tenancy.enabled,
             tags=(self._config.app.plugin_tags or []) + (tags or []),
         )
         app.include_router(system_router)

@@ -11,7 +11,8 @@ Couvre :
   - TenancyConfig     : parsing depuis dict
 """
 
-from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -81,14 +82,15 @@ class TestTenantAwareCache:
         assert count == 2
         assert backend.delete.call_count == 2
 
-    def test_unknown_attrs_delegated_to_backend(self):
+    def test_raw_backend_attributes_are_not_exposed(self):
         from xcore.kernel.tenancy.services import TenantAwareCache
 
         class FakeBackend:
             pipeline = "pipe"
 
         cache = TenantAwareCache(FakeBackend(), "acme")
-        assert cache.pipeline == "pipe"
+        with pytest.raises(AttributeError):
+            _ = cache.pipeline
 
     def test_different_tenants_have_different_prefixes(self):
         from xcore.kernel.tenancy.services import TenantAwareCache
@@ -135,11 +137,11 @@ class TestTenantAwareCache:
 
 
 class TestTenantAwareDB:
-    """Vrai SQLAlchemy/SQLite ; l'isolation PostgreSQL est dans
-    test_tenancy_isolation_real.py."""
+    """SQLAlchemy/SQLite pour les opérations de façade; l'isolation PostgreSQL
+    est vérifiée séparément dans test_tenancy_isolation_real.py."""
 
     @pytest.fixture
-    async def tdb(self, tmp_path):
+    async def tdb(self, tmp_path, monkeypatch):
         from xcore.configurations.sections import DatabaseConfig
         from xcore.kernel.tenancy.services import TenantAwareDB
         from xcore.services.database.adapters.async_sql import AsyncSQLAdapter
@@ -148,6 +150,11 @@ class TestTenantAwareDB:
             "lite", DatabaseConfig(url=f"sqlite+aiosqlite:///{tmp_path}/t.db")
         )
         await adapter.connect()
+
+        async def skip_postgres_hook(self, session):
+            return None
+
+        monkeypatch.setattr(TenantAwareDB, "_set_tenant_schema", skip_postgres_hook)
         yield TenantAwareDB(adapter, "acme")
         await adapter.disconnect()
 
@@ -160,6 +167,10 @@ class TestTenantAwareDB:
         from sqlalchemy import text
 
         async with tdb.session() as sess:
+            with pytest.raises(AttributeError):
+                _ = sess.connection
+            with pytest.raises(AttributeError):
+                _ = sess.get_bind
             assert (await sess.execute(text("SELECT 2"))).scalar() == 2
 
     @pytest.mark.asyncio
@@ -167,19 +178,87 @@ class TestTenantAwareDB:
         assert await tdb.fetch_one("SELECT 1 AS id") == {"id": 1}
         assert await tdb.fetch_all("SELECT 1 AS id") == [{"id": 1}]
 
-    def test_unknown_attrs_delegated_to_db(self):
+    def test_raw_db_handles_are_not_exposed(self):
         from xcore.kernel.tenancy.services import TenantAwareDB
 
         db = MagicMock()
         db.engine = "pg-engine"
-        assert TenantAwareDB(db, "acme").engine == "pg-engine"
+        wrapper = TenantAwareDB(db, "acme")
+        with pytest.raises(AttributeError):
+            _ = wrapper.engine
+        with pytest.raises(AttributeError):
+            _ = wrapper.unknown_raw_method
 
     @pytest.mark.asyncio
-    async def test_non_sql_adapter_is_skipped(self):
+    async def test_non_sql_adapter_fails_closed(self):
         from xcore.kernel.tenancy.services import TenantAwareDB
 
         sess = object()  # pas de get_bind : adapter non SQL (MongoDB)
+        with pytest.raises(RuntimeError, match="dialecte"):
+            await TenantAwareDB(MagicMock(), "acme")._set_tenant_schema(sess)
+
+    @pytest.mark.asyncio
+    async def test_unsupported_sql_dialect_fails_closed(self):
+        from xcore.kernel.tenancy.services import TenantAwareDB
+
+        sess = MagicMock()
+        sess.get_bind.return_value.dialect.name = "sqlite"
+        with pytest.raises(RuntimeError, match="PostgreSQL"):
+            await TenantAwareDB(MagicMock(), "acme")._set_tenant_schema(sess)
+
+    @pytest.mark.asyncio
+    async def test_postgres_schema_is_checked_and_public_is_not_in_search_path(
+        self, monkeypatch
+    ):
+        from sqlalchemy import event
+
+        from xcore.kernel.tenancy.services import TenantAwareDB
+
+        listeners = []
+        monkeypatch.setattr(
+            event, "listen", lambda target, name, fn: listeners.append(fn)
+        )
+        sess = MagicMock()
+        sess.get_bind.return_value.dialect.name = "postgresql"
+        sess.sync_session.in_transaction.return_value = False
+        tdb = TenantAwareDB(MagicMock(), "acme")
+        await tdb._set_tenant_schema(sess)
+
+        def result(value):
+            return SimpleNamespace(scalar=lambda: value)
+
+        conn = MagicMock()
+        conn.execute.side_effect = [result(True), result(None), result('"acme"')]
+        listeners[0](None, None, conn)
+
+        schema_check, schema_params = conn.execute.call_args_list[0].args
+        set_path, path_params = conn.execute.call_args_list[1].args
+        assert "pg_namespace" in str(schema_check)
+        assert schema_params == {"schema": "acme"}
+        assert "set_config" in str(set_path)
+        assert path_params == {"sp": '"acme"'}
+        assert "public" not in path_params["sp"]
+
+    @pytest.mark.asyncio
+    async def test_missing_postgres_schema_fails_closed(self, monkeypatch):
+        from sqlalchemy import event
+
+        from xcore.kernel.tenancy.services import TenantAwareDB
+
+        listeners = []
+        monkeypatch.setattr(
+            event, "listen", lambda target, name, fn: listeners.append(fn)
+        )
+        sess = MagicMock()
+        sess.get_bind.return_value.dialect.name = "postgresql"
+        sess.sync_session.in_transaction.return_value = False
         await TenantAwareDB(MagicMock(), "acme")._set_tenant_schema(sess)
+
+        conn = MagicMock()
+        conn.execute.return_value.scalar.return_value = False
+        with pytest.raises(RuntimeError, match="schéma tenant"):
+            listeners[0](None, None, conn)
+        conn.execute.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_postgres_error_is_not_swallowed(self, monkeypatch):
@@ -256,14 +335,15 @@ class TestTenantAwareScheduler:
         result = sched.get_jobs()
         assert result == [job_acme]
 
-    def test_unknown_attrs_delegated(self):
+    def test_raw_scheduler_attributes_are_not_exposed(self):
         from xcore.kernel.tenancy.services import TenantAwareScheduler
 
         class FakeScheduler:
             timezone = "Europe/Paris"
 
         sched = TenantAwareScheduler(FakeScheduler(), "acme")
-        assert sched.timezone == "Europe/Paris"
+        with pytest.raises(AttributeError):
+            _ = sched.timezone
 
 
 # ─────────────────────────────────────────────────────────────
@@ -516,6 +596,57 @@ class TestTenantMiddleware:
             "server": (host, 80),
         }
 
+    async def _dispatch_with_principal(self, call_next, principal):
+        from starlette.requests import Request
+        from xcore.kernel.tenancy.middleware import TenantMiddleware
+
+        config = self._make_config(enabled=True, default_tenant="default")
+        scope = self._make_scope(headers={"X-Tenant-ID": "acme"})
+        scope.update(method="GET", path="/", query_string=b"", root_path="")
+        request = Request(scope)
+        middleware = TenantMiddleware(MagicMock(), config=config)
+        with patch(
+            "xcore.kernel.tenancy.middleware.resolve_principal_from_request",
+            new=AsyncMock(return_value=principal),
+        ):
+            return await middleware.dispatch(request, call_next)
+
+    @pytest.mark.asyncio
+    async def test_context_is_visible_during_request_and_reset_after_success(self):
+        from starlette.responses import Response
+        from xcore.kernel.api.auth import get_current_principal
+        from xcore.kernel.tenancy.services import _current_tenant_id
+
+        principal = {"sub": "user-1", "tenant": "acme"}
+
+        async def call_next(request):
+            assert _current_tenant_id.get() == "acme"
+            assert get_current_principal() == principal
+            return Response()
+
+        await self._dispatch_with_principal(call_next, principal)
+
+        assert _current_tenant_id.get() == "default"
+        assert get_current_principal() is None
+
+    @pytest.mark.asyncio
+    async def test_context_is_reset_after_request_error(self):
+        from xcore.kernel.api.auth import get_current_principal
+        from xcore.kernel.tenancy.services import _current_tenant_id
+
+        principal = {"sub": "user-1", "tenant": "acme"}
+
+        async def call_next(request):
+            assert _current_tenant_id.get() == "acme"
+            assert get_current_principal() == principal
+            raise RuntimeError("route failed")
+
+        with pytest.raises(RuntimeError, match="route failed"):
+            await self._dispatch_with_principal(call_next, principal)
+
+        assert _current_tenant_id.get() == "default"
+        assert get_current_principal() is None
+
     @pytest.mark.asyncio
     async def test_header_extraction(self):
         from xcore.kernel.tenancy.middleware import TenantMiddleware
@@ -541,15 +672,19 @@ class TestTenantMiddleware:
 
         mw = TenantMiddleware(MagicMock(), config=config)
         request = Request(scope)
-        await mw.dispatch(request, call_next)
+        with patch(
+            "xcore.kernel.tenancy.middleware.resolve_principal_from_request",
+            new=AsyncMock(return_value={"sub": "user-1", "tenant": "acme"}),
+        ):
+            await mw.dispatch(request, call_next)
         assert injected["tenant"] == "acme"
 
     @pytest.mark.asyncio
-    async def test_fallback_to_default_tenant(self):
+    async def test_claim_used_without_request_tenant(self):
         from xcore.kernel.tenancy.middleware import TenantMiddleware
 
         config = self._make_config(
-            enabled=True, header="X-Tenant-ID", default_tenant="public"
+            enabled=True, header="X-Tenant-ID", default_tenant="default"
         )
         injected = {}
 
@@ -569,8 +704,12 @@ class TestTenantMiddleware:
 
         mw = TenantMiddleware(MagicMock(), config=config)
         request = Request(scope)
-        await mw.dispatch(request, call_next)
-        assert injected["tenant"] == "public"
+        with patch(
+            "xcore.kernel.tenancy.middleware.resolve_principal_from_request",
+            new=AsyncMock(return_value={"sub": "user-1", "tenant": "acme"}),
+        ):
+            await mw.dispatch(request, call_next)
+        assert injected["tenant"] == "acme"
 
     @pytest.mark.asyncio
     async def test_disabled_injects_default_tenant(self):
@@ -629,7 +768,11 @@ class TestTenantMiddleware:
 
         mw = TenantMiddleware(MagicMock(), config=config)
         request = Request(scope)
-        await mw.dispatch(request, call_next)
+        with patch(
+            "xcore.kernel.tenancy.middleware.resolve_principal_from_request",
+            new=AsyncMock(return_value={"sub": "user-1", "tenant": "beta"}),
+        ):
+            await mw.dispatch(request, call_next)
         assert injected["tenant"] == "beta"
 
 

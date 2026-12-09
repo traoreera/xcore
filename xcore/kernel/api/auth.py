@@ -12,8 +12,8 @@ class AuthPayload(TypedDict):
     roles: NotRequired[List[str]]
     permissions: NotRequired[List[str]]
     user: NotRequired[dict[str, Any]]
-    # Tenant organisationnel déclaré par le backend auth. Quand présent, il
-    # prime sur le header X-Tenant-ID (anti-IDOR cross-tenant).
+    # Tenant organisationnel déclaré par le backend auth. Le header
+    # X-Tenant-ID n'est qu'une sélection à vérifier contre ce claim.
     tenant: NotRequired[str]
 
 
@@ -64,10 +64,9 @@ def has_auth_backend() -> bool:
     return _backend is not None
 
 
-# ── Résolution de l'utilisateur courant sur l'appel IPC ───────────────────────
-# Même pattern que _current_tenant_id (tenancy/services.py) : ContextVar posée
-# par PluginSupervisor._dispatch() pour l'appel en cours, jamais une mutation
-# d'un objet partagé — chaque tâche asyncio voit sa propre valeur.
+# Contexte principal de la requête HTTP ou de l'appel IPC. Le middleware HTTP
+# le pose à la frontière requête; PluginSupervisor._dispatch() le remplace
+# temporairement pour chaque appel imbriqué.
 _current_principal: ContextVar["AuthPayload | None"] = ContextVar(
     "xcore_current_principal", default=None
 )
@@ -84,10 +83,10 @@ def get_current_principal() -> AuthPayload | None:
 def principal_tenant(payload: AuthPayload | None) -> str | None:
     """
     Tenant déclaré par le principal authentifié, s'il existe : claim
-    `tenant` dédiée, à défaut `user.tenant`. None si absent — l'appelant
-    doit alors retomber sur le tenant non authentifié (header/sous-domaine).
+    `tenant` dédié, à défaut `user.tenant`. None si absent; le code qui exige
+    une portée tenant doit alors refuser la requête.
     """
-    if not payload:
+    if not isinstance(payload, dict) or not payload:
         return None
     tenant = payload.get("tenant")
     if not tenant:
@@ -100,10 +99,10 @@ def principal_tenant(payload: AuthPayload | None) -> str | None:
 async def resolve_principal_from_request(request: RequestAdapter) -> AuthPayload | None:
     """
     Résolution best-effort de l'utilisateur depuis une requête HTTP entrante,
-    via l'AuthBackend enregistré. Ne lève jamais : retourne None si aucun
-    backend n'est enregistré, si aucun token n'est présent, ou s'il est invalide
-    — l'enforcement (401/403) reste la responsabilité de RBACChecker sur les
-    routes qui le requièrent explicitement.
+    via l'AuthBackend enregistré. Retourne None si aucun backend n'est enregistré,
+    si aucun token n'est présent ou si le token est invalide. Les appels du
+    backend peuvent lever; les frontières qui exigent un principal doivent
+    traiter l'absence ou l'échec comme un refus.
     """
     backend = get_auth_backend()
     if backend is None:

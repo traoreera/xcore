@@ -40,14 +40,16 @@
 </p>
 ---
 
-**XCore** is designed to load, isolate, and manage modular extensions (plugins) in a secure, sandboxed environment. It provides a robust foundation for building scalable applications where features can be dynamically added, removed, or updated without affecting the core system.
+**XCore** is designed to load and manage modular extensions (plugins) with distinct execution modes. It provides a foundation for scalable applications where features can be dynamically added, removed, or updated without affecting the core system.
+
+**Trusted Python plugins run in-process and are not sandboxed.** Tenant-aware service wrappers provide defense in depth for trusted code; they do not contain malicious plugins or replace a process/container security boundary.
 
 ## ✨ Key Features
 
 - 🔌 **Plugin-First Architecture**: Everything is a plugin. Keep your core lean and your features modular.
 - ⚡ **High-Performance Runtime**: Optimized EventBus and Warm Pool for minimal latency (Ephemeral/Serverless mode).
 - 🛡️ **Advanced Sandboxing**: AST-based scanning, resource restriction, and C++ security core.
-- 🌐 **Native Multi-tenancy**: Resource isolation (DB/Cache) and tenant-aware routing out of the box.
+- 🌐 **Native Multi-tenancy**: Authenticated tenant binding and scoped DB/cache services (PostgreSQL for schema isolation).
 - 🚀 **Built on FastAPI**: Leverage the speed and ecosystem of one of the fastest Python frameworks.
 - 📦 **Service Container**: Seamless management of Databases (SQLAlchemy), Cache (Redis or tiered Memory+Redis), and Schedulers.
 - 🛠️ **Dev-Friendly CLI**: Hot-reload plugins, sign manifests, and verify system health with one command.

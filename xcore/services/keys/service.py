@@ -315,9 +315,22 @@ class KeyService(BaseService):
 
     @staticmethod
     def _tenant(tenant_id: str | None) -> str:
-        if tenant_id is None:
-            from ...kernel.tenancy.services import _current_tenant_id
+        from ...kernel.api.auth import get_current_principal, principal_tenant
+        from ...kernel.tenancy.services import _current_tenant_id, _validate_tenant
 
+        principal = get_current_principal()
+        if principal is not None:
+            bound_tenant = principal_tenant(principal)
+            if bound_tenant is None:
+                raise KeyServiceError("principal authentifié sans claim tenant")
+            try:
+                bound_tenant = _validate_tenant(bound_tenant)
+            except ValueError as exc:
+                raise KeyServiceError("claim tenant invalide") from exc
+            if tenant_id is not None and tenant_id != bound_tenant:
+                raise KeyServiceError("tenant_id différent du principal authentifié")
+            tenant_id = bound_tenant
+        elif tenant_id is None:
             tenant_id = _current_tenant_id.get()
         if not isinstance(tenant_id, str) or not tenant_id:
             raise KeyServiceError("tenant_id vide")

@@ -162,8 +162,9 @@ class TrustedBase(ABC):
         from .auth import get_current_principal
 
         # Source de vérité : tenant de la requête en cours (ContextVar posée par
-        # le supervisor). ctx.tenant_id est figé au chargement ("default") et
-        # ferait perdre le tenant aux appels imbriqués. Fallback sur ctx.tenant_id
+        # le middleware HTTP ou le supervisor). ctx.tenant_id est figé au
+        # chargement ("default") et ferait perdre le tenant aux appels imbriqués.
+        # Fallback sur ctx.tenant_id
         # quand aucun tenant n'est posé (tenancy désactivée, hors requête).
         tenant_id = _current_tenant_id.get(None) or self.ctx.tenant_id
 

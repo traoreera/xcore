@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from xcore.kernel.api.auth import get_current_principal
 from xcore.kernel.api.contract import TrustedBase
 from xcore.kernel.runtime.supervisor import PluginSupervisor
 from xcore.kernel.tenancy.services import _current_tenant_id
@@ -56,6 +57,7 @@ async def _boot_supervisor(tmp: str) -> PluginSupervisor:
 
 async def test_nested_call_keeps_request_tenant():
     seen = {}
+    principal = {"sub": "user-1", "tenant": "acme"}
     with tempfile.TemporaryDirectory() as tmp:
         sup = await _boot_supervisor(tmp)
 
@@ -68,16 +70,20 @@ async def test_nested_call_keeps_request_tenant():
 
         async def handle_b(action, payload):
             seen["tenant"] = _current_tenant_id.get()
+            seen["principal"] = get_current_principal()
             return {"status": "ok"}
 
         sup._permissions.grant_all("a")
         sup._permissions.grant_all("b")
         sup._loader = _Loader({"a": _Handler(handle_a), "b": _Handler(handle_b)})
 
-        result = await sup.call("a", "run", {}, tenant_id="acme")
+        result = await sup.call("a", "run", {}, tenant_id="acme", principal=principal)
 
     assert result["status"] == "ok", result
     assert seen["tenant"] == "acme"
+    assert seen["principal"] == principal
+    assert _current_tenant_id.get() == "default"
+    assert get_current_principal() is None
 
 
 async def test_call_plugin_falls_back_to_ctx_tenant_without_contextvar():
