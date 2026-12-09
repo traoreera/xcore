@@ -7,14 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-12-09
+
 ### Security
 - **Audit de sécurité complet + correctifs (7 PRs)** — revue approfondie du kernel, du sandbox, de la tenancy et des services. Détail dans `AUDIT.md`.
   - **Sandbox** : fermeture de plusieurs vecteurs d'évasion (`import __main__`/worker exposant `builtins_open` et le flag du guard, modules `asyncio.*` donnant accès à `os`/`socket`/`subprocess` via attributs, `manifest.env` non filtré permettant de désactiver les quotas ou injecter `LD_PRELOAD`, interpréteur `venv/bin/python` fourni par le plugin exécuté sans signature, `socket` déjà chargé par asyncio patché au runtime).
   - **IPC sandbox** : chaque requête porte désormais `ipc_id` + `ipc_token` par worker, echo obligatoire dans la réponse — les lignes forgées écrites directement sur stdout par du code plugin sont ignorées.
   - **IPC admin** : nouvelle clé optionnelle `app.admin_key` dédiée aux routes mutantes (`enable`/`disable`/`reload`/`load`/`unload`) — la clé standard ne donne plus le god-mode. Rétrocompatible : sans `admin_key`, comportement inchangé.
-  - **Tenancy** : le tenant est désormais lié au principal authentifié (claim `tenant` ou `user.tenant` dans `AuthPayload` prime sur `X-Tenant-ID`) — fin de l'IDOR cross-tenant par header spoofé.
+  - **Tenancy** : le tenant est désormais lié au principal authentifié sur toute la requête — avec `tenancy.enabled`, une route sans principal authentifié est rejetée (401), un principal sans claim `tenant`/`user.tenant` est rejeté (403) et un `X-Tenant-ID`/sous-domaine divergent du claim est rejeté (403 `tenant_mismatch`). Fini l'IDOR cross-tenant par header spoofé.
+  - **Isolation tenant durcie** : `TenantAwareDB` n'expose plus la connexion ni l'engine bruts (sessions via allowlist `_TenantAwareSession`), l'isolation DB est **PostgreSQL-only et fail-closed** — le schéma tenant est vérifié dans `pg_namespace` à chaque transaction et `search_path` ne retombe plus sur `public`. `KeyService` dérive le tenant du principal authentifié et refuse tout `tenant_id` divergent.
   - **Durcissement** : signature des plugins corrigée (vrais motifs glob, symlinks vérifiés), credentials masqués dans les status/health, outbox soumise à `allowed_callers`, worker robuste face aux réponses non-sérialisables, purge outbox réparée (`_last_purge` initialisé à `-inf`).
   - **Dette** : retry limité aux timeouts (plus de doublons d'effets de bord), `RedisCacheBackend.keys()` via `SCAN` itératif, `.env` plugin scopé à son manifeste (fini la fuite `${VAR}` cross-plugin), marketplace exige `https` (clé API Bearer).
+
+### Changed
+- **BREAKING (tenancy)** : avec `tenancy.enabled=true`, **toutes** les routes HTTP exigent un principal authentifié porteur d'un claim tenant — y compris `/health`, `/metrics`, `/docs` et les routes admin derrière `verify_api_key`. Les sondes et scrapeurs doivent présenter des credentials valides. Sans claim tenant, aucune route tenant n'est accessible.
+- **BREAKING (tenancy DB)** : `isolate_db` ne supporte plus que PostgreSQL et échoue explicitement sur les autres dialectes ; le schéma tenant doit exister et `public` n'est plus un repli implicite — qualifier explicitement les tables partagées (`public.catalogue`).
 
 ### Notes
 - `app.admin_key` est opt-in : décommenter `admin_key:` dans `integration.yaml` pour activer la séparation des clés IPC.
