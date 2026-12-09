@@ -96,6 +96,7 @@ nav:
       - Plugin Registry: advanced/registry.md
       - Middleware Pipeline: advanced/middleware.md
       - Middleware Internals: advanced/middleware-internals.md
+      - V3 Native Runtime (target): advanced/v3-runtime.md
   - Reference:
       - Xcore Configuration: reference/xcore-config.md
   - Examples:

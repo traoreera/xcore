@@ -1,12 +1,12 @@
 ---
 title: Multi-Tenancy
-description: Transparent resource isolation for SaaS and multi-tenant applications in Xcore.
+description: Authenticated tenant binding and scoped resource isolation in Xcore.
 icon: material/account-group
 ---
 
 # Multi-Tenancy
 
-Xcore is built from the ground up to support multi-tenant applications. It provides transparent isolation for databases, caches, and scheduled jobs, allowing you to build SaaS platforms where each customer's data is strictly separated.
+Xcore provides tenant-aware service wrappers and request context propagation for multi-tenant applications. Isolation is enabled with `tenancy.enabled`; it depends on an authenticated tenant claim, correctly provisioned PostgreSQL schemas, and using the scoped service interfaces described below.
 
 ---
 
@@ -19,49 +19,53 @@ Xcore is built from the ground up to support multi-tenant applications. It provi
 
 ### Key Concepts
 
-#### Transparent Isolation
-The core philosophy of Xcore multi-tenancy is **transparency**. A plugin developer writes code as if there were only one tenant. Xcore automatically handles the isolation layer at the service level based on the `tenant_id` of the current request.
+#### Scoped service interfaces
+Tenant-aware wrappers apply the current request's scope to the supported database, cache, and scheduler operations. Application code must use those scoped interfaces; directly accessing host-level services is outside the wrapper guarantee.
 
-#### The extraction flow
-For every HTTP request, Xcore extracts the `tenant_id` before it reaches your plugin.
+#### Authenticated tenant binding
+When tenancy is enabled, every HTTP request handled by the Xcore application must resolve to an authenticated principal with a valid `tenant` or `user.tenant` claim. `X-Tenant-ID` and the optional subdomain are only requested-tenant selectors: if either selector is present, it must match the authenticated claim. They never establish identity by themselves.
+
+An absent principal is rejected with `401`; a principal without a tenant claim or a selector mismatch is rejected with `403`; malformed tenant values are rejected with `400`. There is no implicit default-tenant fallback while tenancy is enabled.
 
 ```mermaid
 sequenceDiagram
     participant C as HTTP Client
-    participant M as TenantMiddleware
+    participant M as TenantMiddleware + AuthBackend
     participant S as Supervisor
     participant P as Plugin
 
-    C->>M: GET /v1/data (Header X-Tenant-ID: acme)
-    M->>M: Extract tenant_id = "acme"
-    M->>S: call("plugin", "get_data", tenant_id="acme")
+    C->>M: GET /v1/data (authenticated principal + optional X-Tenant-ID)
+    M->>M: Validate principal claim and requested tenant
+    M->>S: call("plugin", "get_data", tenant_id=claim)
     S->>P: Inject wrapped services (Tenant: acme)
     P->>P: cache.get("key")
     Note right of P: Actually calls cache.get("acme:key")
 ```
+
+The verified tenant and principal are held in request-scoped context for the complete HTTP request, including mounted plugin routes and host endpoints, and reset after success or failure. Nested IPC dispatch temporarily scopes the same context and restores the outer request values.
 
 ---
 
 ### Practical Guide
 
 #### 1. Enabling Multi-Tenancy
-Enable and configure the extraction strategy in your `xcore.yaml`.
+Enable tenancy and configure how a requested tenant is selected in your `xcore.yaml`.
 
 ```yaml linenums="1" title="xcore.yaml"
 tenancy:
   enabled: true
   header: "X-Tenant-ID"    # (1)!
   subdomain: true          # (2)!
-  default_tenant: "public" # (3)!
+  default_tenant: "default" # (3)!
 
   isolate_db: true         # (4)!
   isolate_cache: true      # (5)!
   isolate_scheduler: false
 ```
 
-1.  Extract tenant from `X-Tenant-ID` HTTP header.
-2.  Extract from subdomain: `acme.myapp.com` → `acme`.
-3.  Fallback if no tenant is found.
+1.  Treat `X-Tenant-ID` as an optional selector and require it to match the authenticated claim.
+2.  Treat the subdomain (`acme.myapp.com` → `acme`) as another optional selector, not identity.
+3.  Compatibility default used when tenancy is disabled; it is not a fallback when enabled.
 4.  Enable PostgreSQL `search_path` isolation.
 5.  Enable automatic key prefixing for Redis/Memory cache.
 
@@ -87,9 +91,11 @@ class Plugin(TrustedBase):
 ### Isolation Strategies
 
 #### Database (PostgreSQL Schema)
-When `isolate_db` is `true`, Xcore executes `SET search_path TO <tenant_id>, public` at the start of every database session.
-- You must ensure that a schema named `<tenant_id>` exists in your database.
-- Tables in the `public` schema act as shared data across all tenants.
+When `isolate_db` is `true`, Xcore verifies that the tenant schema exists and sets a transaction-local `search_path` containing only that schema.
+- Provision and migrate each tenant schema before the tenant can use the database; Xcore does not create schemas automatically.
+- A missing schema or a non-PostgreSQL adapter is an explicit error. There is no fallback to `public`.
+- Access shared tables explicitly with a qualified name such as `public.catalogue`; ensure database permissions are appropriate. Do not rely on unqualified lookup to fall back to `public`.
+- Setting `isolate_db: false` disables this automatic protection; only do so when the application supplies and tests another tenant-isolation mechanism.
 
 #### Cache (Key Prefixing)
 When `isolate_cache` is `true`, the `CacheService` wraps the backend and prefixes all keys:
@@ -99,6 +105,11 @@ When `isolate_cache` is `true`, the `CacheService` wraps the backend and prefixe
 #### Scheduler (Job ID Prefixing)
 If `isolate_scheduler` is `true`, job IDs are prefixed with the tenant ID. This allows multiple tenants to schedule jobs with the same logical ID (e.g., `daily_report`) without collision.
 
+#### Routes, IPC, and plugin trust
+- By default, no HTTP route is exempt from tenant authentication while tenancy is enabled. This includes host endpoints and custom plugin routes. There is no built-in route-level exemption; public/non-tenant routes must be deliberately mounted outside the tenant middleware or use a separately implemented and reviewed exception. Never treat a header or subdomain as proof of identity.
+- IPC clients must send credentials accepted by the configured `AuthBackend`, yielding a principal with a tenant claim. `X-Plugin-Key` authenticates the plugin API key only; it does not bind a caller to a tenant.
+- Trusted Python plugins execute as trusted application code. Tenant-aware wrappers reduce accidental bypasses but are not a sandbox; do not load untrusted Python plugins in-process or expose raw service handles to them.
+
 ---
 
 ### API Reference
@@ -106,21 +117,26 @@ If `isolate_scheduler` is `true`, job IDs are prefixed with the tenant ID. This 
 #### `TenantMiddleware`
 | Option | Default | Description |
 |--------|---------|-------------|
-| `header` | `"X-Tenant-ID"` | HTTP header name to look for the tenant ID. |
-| `subdomain` | `false` | If `true`, extracts the first part of the host as the tenant ID. |
-| `default_tenant`| `"default"` | The ID used if no other extraction strategy succeeds. |
+| `enabled` | `false` | Requires an authenticated principal with a valid tenant claim when enabled. |
+| `header` | `"X-Tenant-ID"` | Optional requested-tenant header, checked against the authenticated claim. |
+| `subdomain` | `false` | If `true`, uses the first host label as a requested tenant, checked against the claim. |
+| `default_tenant`| `"default"` | Compatibility tenant when tenancy is disabled; never an enabled-mode identity fallback. |
 
 ---
 
 ### Common Errors & Pitfalls
 
 !!! danger "PostgreSQL Schema Missing"
-    If `isolate_db` is enabled but the schema for a tenant does not exist, PostgreSQL will not raise an error immediately, but your queries will fail if they try to access tables that only exist in the tenant schema.
-    **Fix**: Automate schema creation when a new tenant is provisioned.
+    If `isolate_db` is enabled but the schema for a tenant does not exist, Xcore rejects the database operation before running the plugin query. Xcore does not create or migrate schemas.
+    **Fix**: Provision and migrate the tenant schema before accepting requests for that tenant.
 
 !!! warning "Non-PostgreSQL Databases"
-    `SET search_path` is a PostgreSQL-specific feature. If you use MySQL or SQLite, `isolate_db` will have no effect.
-    **Fix**: You must manually prefix your table names or use separate database connections for each tenant.
+    `isolate_db` supports PostgreSQL only. With another dialect or an unsupported adapter, access fails explicitly rather than silently proceeding without isolation.
+    **Fix**: Use a supported PostgreSQL adapter, or disable `isolate_db` only after implementing and testing a separate isolation strategy.
+
+!!! warning "Principal without tenant claim"
+    When tenancy is enabled, a principal without a valid tenant claim cannot access tenant routes, even if it supplies `X-Tenant-ID`.
+    **Fix**: Configure the `AuthBackend` to return the authenticated tenant claim, or explicitly separate a genuinely public route from tenant middleware.
 
 !!! failure "Shared Cache Corruption"
     If you disable `isolate_cache` but use the same Redis instance for all tenants, one tenant can overwrite or read another tenant's data.
@@ -130,8 +146,8 @@ If `isolate_scheduler` is `true`, job IDs are prefixed with the tenant ID. This 
 
 ### Best Practices
 
-!!! success "Use Default Tenant for Public Data"
-    Use the `default_tenant` (e.g., `public`) for data that should be shared across all customers, such as global configurations or read-only catalogs.
+!!! success "Qualify Shared Data"
+    Address shared tables explicitly (for example, `public.catalogue`) and grant only the required database permissions. Never use `default_tenant` or an implicit `public` fallback to share data across tenants.
 
 !!! tip "Provisioning Flow"
     Create a "Tenant Manager" plugin that handles the lifecycle of a tenant: creating the PostgreSQL schema, running migrations, and initializing default cache settings.

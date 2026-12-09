@@ -8,7 +8,7 @@ Ce document présente l'état actuel du framework XCore par rapport aux objectif
 | :--- | :--- | :--- | :--- |
 | **V1** | Fondation Kernel | **Terminé** | 100% |
 | **V2** | Industrialisation | **Terminé** | 100% |
-| **V3** | Distribution | **Avancé** | 25% |
+| **V3** | Distribution | **Préparation** | 0% du périmètre runtime distribué |
 | **V4** | Cloud Native | **Démarré** | 5% |
 | **V5** | Intelligence Native | **Concept** | 0% |
 
@@ -50,14 +50,18 @@ Ce document présente l'état actuel du framework XCore par rapport aux objectif
 | Hot Cache avancé | ✅ | Backend étagé (mémoire L1 + Redis L2) — `xcore/services/cache/backends/tiered.py` |
 | Optimisations loader | ✅ | Tri topologique par vagues implémenté |
 
-**Fenêtre de maintenance V2** : V2 reste feature-complete et tourne en production jusqu'à **décembre 2026** avant le démarrage de V3 — chaque bug trouvé en prod est patché en release V2.3.x plutôt que fondu dans le travail V3. Voir `CHANGELOG.md`.
+**Fenêtre de maintenance V2** : V2 reste feature-complete et en maintenance jusqu'au **31/12/2026**. Les problèmes de production sont traités dans les releases de maintenance V2, pas intégrés au travail V3. Cet état est daté du **09/12/2026** : la fenêtre est toujours active. Voir `CHANGELOG.md`.
 
 ---
 
 ## 🌐 V3 — Distribution
 **Objectif : Sortir du mono-processus.**
 
-**Spécification technique (28/09/2026)** : `roadmap/V3_NATIVE_RUNTIME_SPEC.md` — Python reste le plan de contrôle (plugins, SDK, API, orchestration) ; un nouveau runtime natif Rust (`xcore-runtime`, embarqué via PyO3) prend en charge l'appartenance au cluster, le transport inter-nœuds, le routage, le volet distribué de XBus, le circuit breaker et le failover. Chaque ligne du tableau ci-dessous correspond à une section de cette spec — rien n'est encore implémenté, c'est l'architecture cible pour une fois la fenêtre de maintenance V2 terminée.
+**État au 09/12/2026 : conception uniquement; l'implémentation du runtime distribué n'a pas commencé.** L'estimation précédente de 25 % est retirée, car elle ne reposait sur aucun dénominateur ni critère d'achèvement défini. Aucun code V3 n'existe dans le dépôt : pas de crate Rust, pas de chaîne de compilation native, pas de transport cluster. Un scaffold de compilation Rust a été introduit puis **retiré** : il ne portait aucune capacité et laissait croire que la Phase 1 avait commencé. La fenêtre de maintenance V2 reste active jusqu'au 31/12/2026; l'implémentation de la **Phase 1 — Native Core** est prévue après sa clôture.
+
+**La documentation de conception V3 tient en trois fichiers, pas plus** : la [spécification normative `V3_NATIVE_RUNTIME_SPEC.md`](V3_NATIVE_RUNTIME_SPEC.md) reste la référence de la cible; [`V3_DESIGN.md`](V3_DESIGN.md) en décline la cible (pourquoi Rust, architecture, frontière Python↔Rust, sémantique distribuée, sécurité, modèle de menaces, compatibilité des plugins); [`V3_DECISIONS.md`](V3_DECISIONS.md) est la source unique de tout ce qui a un statut (registre ADR, écarts assumés vs spécification, questions ouvertes par phase, phases et critères de sortie, référence de performance). La [page MkDocs](../doc/advanced/v3-runtime.md) est l'introduction publique.
+
+**Spécification technique (28/09/2026)** : `roadmap/V3_NATIVE_RUNTIME_SPEC.md` définit Python comme plan de contrôle (plugins, SDK, API, orchestration) et un runtime natif Rust (`xcore-runtime`, embarqué via PyO3) pour l'appartenance au cluster, le transport inter-nœuds, le routage, XBus distribué, le circuit breaker et le failover. Le tableau ci-dessous distingue les fondations mono-nœud déjà présentes du périmètre distribué encore à implémenter.
 
 | Fonctionnalité | État | Localisation / Note |
 | :--- | :---: | :--- |
@@ -66,10 +70,11 @@ Ce document présente l'état actuel du framework XCore par rapport aux objectif
 | Routage inter-nœuds | ❌ | Non implémenté |
 | Cluster IPC | ❌ | Non implémenté |
 | Distributed Event Bus | ❌ | Non implémenté |
-| Multi-tenancy complet | ✅ | `xcore/kernel/tenancy/` (Wrappers DB/Cache/Sched) |
+| Fondation d'isolation tenant locale | ✅ | Contexte de requête lié au principal authentifié et wrappers tenant-aware dans `xcore/kernel/tenancy/`; portée mono-nœud |
+| Contexte tenant inter-nœuds | ❌ | Requis par les §§9 et 38 de la spécification; transport inter-nœuds absent |
 | AgentBase IA | ❌ | Non implémenté |
-| Hot Reload Plugins | ✅ | `PluginLoader.reload` fonctionnel |
-| Service Hot-Swap | ✅ | Partiel via reload et Registry dynamique |
+| Hot Reload Plugins | ✅ | Capacité Python existante via `PluginLoader.reload`; pas un jalon de distribution V3 |
+| Service Hot-Swap | ⚠️ | Partiel via reload et Registry dynamique; pas un jalon de distribution V3 |
 | Circuit Breaker | ❌ | Non implémenté |
 | Failover | ❌ | Non implémenté |
 
@@ -100,25 +105,28 @@ Ce document présente l'état actuel du framework XCore par rapport aux objectif
 
 ---
 
-## 🔍 Analyse Technique (MàJ v2.7.0)
+## 🔍 Analyse Technique (état au 09/12/2026)
 
 ### Points Forts
 - **Runtime Avancé (V2)** : Le support des plugins éphémères avec Warm Pool est une réussite technique majeure, permettant des performances "cold start" minimales.
 - **Sécurité & Performance** : Les optimisations récentes sur l'EventBus et le moteur de permissions ont réduit la latence sur le chemin critique.
 - **Observabilité (V2)** : Vrai SDK OpenTelemetry + propagation W3C bout en bout (HTTP → appels plugins → IPC sandbox) — clôt les deux derniers ⚠️ de V2.
-- **Tenancy (V3)** : L'isolation des ressources (DB/Cache) par tenant est mature et validée par les tests d'intégration.
+- **Isolation tenant locale (fondation de V3)** : les requêtes HTTP sont liées au claim tenant authentifié, le contexte est propagé puis réinitialisé, et les wrappers de services assurent l'isolation locale. La propagation inter-nœuds reste à implémenter pour V3.
 - **Durcissement du cycle de vie des plugins (V2, v2.6.0)** : état actif/inactif persistant (`PluginStateStore`) qui survit aux redémarrages, ramasse-miette forcé au unload (jobs scheduler, health checks, abonnements events/hooks, services exportés — fuyaient silencieusement auparavant), et une surface de contrôle HTTP (`/plugins/ipc/registry|enable|disable|audit|events`) avec journal d'audit des appels IPC et de l'activité events/hooks. Voir `CHANGELOG.md` [2.6.0].
 - **Hygiène des dépendances (v2.7.0)** : `dependencies` du noyau réduit à ce dont `import xcore` et le boot zero-config ont réellement besoin ; les paquets spécifiques à un backend (drivers DB, Redis, Celery, Alembic, exporteur OTLP) déplacés en extras optionnels — corrige au passage un trou où `prometheus-client` était importé par du code noyau mais uniquement disponible en dépendances dev. Voir `CHANGELOG.md` [2.7.0].
 - **Durcissement du sandbox (v2.6.1/v2.6.2)** : 3 techniques d'évasion sandbox confirmées (`asyncio.create_subprocess_exec`/`_shell`, remontée `__subclasses__()` vers un `subprocess.Popen` déjà chargé, `import posix` dynamique) trouvées par test dynamique et corrigées en patchant directement les objets dangereux plutôt qu'en filtrant seulement les imports par nom — voir `reports/sandbox_dynamic_security_analysis_2026-09-28.md`. Par ailleurs, un `execution_mode` non précisé dans `plugin.yaml` retombe désormais sur `sandboxed` plutôt que sur `legacy` (équivalent à `trusted`) — fail-closed au lieu de fail-open. Voir `CHANGELOG.md` [2.6.1]/[2.6.2].
-- **Audit de sécurité complet + correctifs (v2.9.x, PRs #321–#327)** : revue approfondie du kernel, du sandbox, de la tenancy et des services (suivi dans `AUDIT.md`). Plusieurs vecteurs d'évasion sandbox fermés (`import __main__`/worker exposant `builtins_open`, accès `os`/`socket`/`subprocess` via attributs `asyncio.*`, `manifest.env` non filtré, interpréteur `venv/bin/python` du plugin exécuté sans signature), tenant lié au principal authentifié (claim `tenant`/`user.tenant` prime sur `X-Tenant-ID` — IDOR cross-tenant fermé), clé optionnelle `app.admin_key` pour scoper les routes admin IPC, et `ipc_id`/`ipc_token` par requête pour qu'une réponse worker forgée écrite directement sur fd 1 soit ignorée. Le pattern d'authentification de message IPC implémenté ici est le même mécanisme dont le protocole filaire V3 aura besoin (§15/§25 de `V3_NATIVE_RUNTIME_SPEC.md`) pour la confiance inter-nœuds — précédent éprouvé dans le repo, pas un problème de design nouveau.
+- **Audit de sécurité complet + correctifs (v2.9.x, PRs #321–#327)** : revue approfondie du kernel, du sandbox, de la tenancy et des services (suivi dans `AUDIT.md`). Plusieurs vecteurs d'évasion sandbox fermés (`import __main__`/worker exposant `builtins_open`, accès `os`/`socket`/`subprocess` via attributs `asyncio.*`, `manifest.env` non filtré, interpréteur `venv/bin/python` du plugin exécuté sans signature), obligation d'un claim tenant authentifié valide et rejet d'un `X-Tenant-ID` divergent, clé optionnelle `app.admin_key` pour scoper les routes admin IPC, et `ipc_id`/`ipc_token` par requête pour qu'une réponse worker forgée écrite directement sur fd 1 soit ignorée. Le pattern d'authentification de message IPC implémenté ici est le même mécanisme dont le protocole filaire V3 aura besoin (§15/§25 de `V3_NATIVE_RUNTIME_SPEC.md`) pour la confiance inter-nœuds — précédent éprouvé dans le repo, pas un problème de design nouveau.
+- **Durcissement tenancy (arbre de travail actuel)** : contexte tenant/principal sur toute la requête, wrappers tenant-aware stricts, isolation DB PostgreSQL avec validation du schéma, et validation des opérations `KeyService` à tenant explicite sont présents dans l'implémentation et les tests. Ces garanties sont locales au nœud et ne signifient pas que la propagation V3 entre nœuds est achevée.
 
 ### Limites connues à suivre pendant la fenêtre de maintenance V2
 - **`self.tracer` / `self.metrics` / `self.health` valent `None` dans les plugins ephemeral/sandboxed** — aucun `PluginContext` injecté dans `sandbox/worker.py`. Le tracing automatique côté superviseur couvre quand même ces appels ; seuls les spans/métriques custom écrits dans le code d'un plugin ephemeral sont affectés.
 - **Le cache étagé n'a pas d'invalidation push inter-nœuds** — la fraîcheur du L1 est bornée par le `ttl`, pas garantie immédiate. Compromis assumé et documenté.
 - **`ExecutionMode.LEGACY` reste fonctionnellement un pur alias de `TRUSTED`**, et peut toujours être demandé explicitement (`execution_mode: legacy` dans `plugin.yaml`) — seul le défaut *implicite* a changé (v2.6.2), la valeur d'enum elle-même n'a pas été retirée. `LagacyActivator` (coquille dans le nom) reste du code mort, levant `NotImplementedError` inconditionnellement — sans danger (jamais instancié : `PluginLoader` fait pointer `ExecutionMode.LEGACY` vers `TrustedActivator()`) mais à supprimer dans un futur nettoyage.
-- **`TenantAwareDB.__getattr__`/`.engine` exposent le handle DB brut** — un plugin qui atteint l'engine non encapsulé contourne l'isolation tenant. Limite "trusted" assumée, documentée dans `AUDIT.md` ; les plugins sandboxés ne devraient pas recevoir de handles de services bruts.
+- **Les plugins Python de confiance ne sont pas sandboxés par les wrappers tenant** — les wrappers ne délèguent plus publiquement aux API DB/cache/scheduler brutes et l'isolation DB non prise en charge échoue explicitement; les attributs internes Python restent accessibles au code de confiance, qui demeure dans la frontière de confiance du processus. V3 devra authentifier les nœuds et propager séparément le contexte tenant sur le réseau.
 - **`app.admin_key` est opt-in** — les déploiements qui ne la définissent pas gardent le comportement historique à clé unique pour les routes admin IPC. La définir pour séparer les credentials d'appel de ceux d'administration.
 
-### Chantiers Prioritaires (V3, une fois la fenêtre de maintenance terminée)
-1. **Clustering (V3)** : C'est le saut technologique manquant. Le framework doit pouvoir communiquer entre nœuds (Cluster IPC).
-2. **Résilience (V3)** : Implémenter Circuit Breaker et Failover pour la stabilité inter-plugins.
+### Chantiers prioritaires (V3, après la fenêtre de maintenance)
+1. **Phase 1 — Native Core** : livrer le crate runtime Rust, les bindings Python, l'abstraction IPC native, la sérialisation et une base de benchmarks, tout en conservant le fallback Python.
+2. **Transport et fédération** : implémenter l'identité des nœuds, la gestion des connexions, les appels distants, la fédération statique et le routage inter-nœuds.
+3. **Comportement distribué** : propager le tenant authentifié et les événements XBus entre nœuds, puis ajouter circuit breaker, retry, failover et backpressure.
+4. **Jalon de production** : terminer les tests d'intégration, d'échec, de chaos, de compatibilité, de sécurité, d'observabilité et de charge de la spécification avant de déclarer V3 prête pour la production.

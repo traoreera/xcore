@@ -317,14 +317,18 @@ class TenancyConfig:
     """
     Configuration du système multi-tenant.
 
-    enabled          → active/désactive tout le système (défaut: False)
-    header           → nom du header HTTP lu pour extraire le tenant_id
-    subdomain        → active l'extraction depuis le sous-domaine
-    default_tenant   → tenant utilisé si aucun header/sous-domaine trouvé
-    isolate_cache      → préfixe automatique des clés cache par tenant_id
-    isolate_db         → applique SET search_path par tenant_id (PostgreSQL)
-    isolate_scheduler  → préfixe les job_id APScheduler par tenant_id
-    enforce_ipc        → active la vérification allowed_callers sur IPC
+    enabled : active la tenancy (défaut : False). Si activée, chaque route HTTP
+        requiert un principal authentifié portant un claim `tenant` ou `user.tenant`.
+    header / subdomain : sélectionnent un tenant demandé, jamais une identité;
+        toute valeur présente doit correspondre au claim authentifié.
+    default_tenant : tenant de compatibilité lorsque la tenancy est désactivée.
+    isolate_cache : préfixe automatiquement les clés cache par tenant_id.
+    isolate_db : applique un search_path limité au schéma tenant (PostgreSQL).
+        Le schéma doit exister; les autres dialectes échouent explicitement et
+        `public` n'est jamais ajouté comme schéma de repli.
+    isolate_scheduler : préfixe les job_id APScheduler par tenant_id.
+    enforce_ipc : active la vérification `allowed_callers` sur IPC; cela ne
+        remplace pas l'authentification tenant des requêtes HTTP.
     """
 
     enabled: bool = False
