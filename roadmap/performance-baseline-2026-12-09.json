@@ -1,0 +1,53 @@
+{
+  "meta": {
+    "xcore_version": "2.9.1",
+    "python_version": "3.14.0",
+    "platform": "linux",
+    "timestamp": "2026-12-09T10:15:38.540139",
+    "cpu_count": 8,
+    "total_duration_s": 0.5975710380007513,
+    "results": [
+      {
+        "name": "ipc_plugin_hop_trusted",
+        "category": "ipc",
+        "iterations": 400,
+        "total_ms": 29.94662380660884,
+        "mean_ms": 0.0748665595165221,
+        "median_ms": 0.06254651816561818,
+        "p95_ms": 0.1306449994444847,
+        "p99_ms": 0.2314650046173483,
+        "min_ms": 0.05136200343258679,
+        "max_ms": 0.3619900089688599,
+        "std_ms": 0.03375552188172867,
+        "throughput_ops_sec": 13357.098368856026,
+        "memory_delta_mb": 0.0,
+        "errors": 0,
+        "notes": "Kernel -> Caller -> Receiver"
+      }
+    ],
+    "capacity": {},
+    "system_info": {
+      "cpu_count": 8,
+      "total_ram_gb": 15.3
+    }
+  },
+  "results": [
+    {
+      "name": "ipc_plugin_hop_trusted",
+      "category": "ipc",
+      "iterations": 400,
+      "total_ms": 29.94662380660884,
+      "mean_ms": 0.0748665595165221,
+      "median_ms": 0.06254651816561818,
+      "p95_ms": 0.1306449994444847,
+      "p99_ms": 0.2314650046173483,
+      "min_ms": 0.05136200343258679,
+      "max_ms": 0.3619900089688599,
+      "std_ms": 0.03375552188172867,
+      "throughput_ops_sec": 13357.098368856026,
+      "memory_delta_mb": 0.0,
+      "errors": 0,
+      "notes": "Kernel -> Caller -> Receiver"
+    }
+  ]
+}
