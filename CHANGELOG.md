@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.10.0] - 2026-12-09
+## [2.11.0] - 2026-12-09
 
 ### Security
 - **Audit de sécurité complet + correctifs (7 PRs)** — revue approfondie du kernel, du sandbox, de la tenancy et des services. Détail dans `AUDIT.md`.
