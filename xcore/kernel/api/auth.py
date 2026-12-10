@@ -80,7 +80,9 @@ def get_current_principal() -> AuthPayload | None:
     return _current_principal.get()
 
 
-def principal_tenant(payload: AuthPayload | None, claim: str | None = None) -> str | None:
+def principal_tenant(
+    payload: AuthPayload | None, claim: str | None = None
+) -> str | None:
     """
     Tenant déclaré par le principal authentifié, s'il existe : claim
     `tenant` dédié, à défaut `user.tenant`. None si absent; le code qui exige

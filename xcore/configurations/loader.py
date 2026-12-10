@@ -475,7 +475,9 @@ class ConfigLoader:
         raw_public = d.get("public_paths", ()) or ()
         if isinstance(raw_public, str):
             # Une chaîne n'est pas une liste : « /a » deviendrait {/, a}. On le dit plutôt que de le deviner.
-            raise ValueError("tenancy.public_paths : une liste de chemins est attendue, pas une chaîne")
+            raise ValueError(
+                "tenancy.public_paths : une liste de chemins est attendue, pas une chaîne"
+            )
         public_paths = tuple(raw_public)
         for pattern in public_paths:
             if problem := public_path_problem(pattern):
