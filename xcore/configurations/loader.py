@@ -37,6 +37,7 @@ from .sections import (
     TracingConfig,
     WorkerConfig,
     XcoreConfig,
+    public_path_problem,
 )
 
 logger = get_logger("xcore.config")
@@ -471,10 +472,23 @@ class ConfigLoader:
 
     @staticmethod
     def _parse_tenancy(d: dict) -> TenancyConfig:
+        raw_public = d.get("public_paths", ()) or ()
+        if isinstance(raw_public, str):
+            # Une chaîne n'est pas une liste : « /a » deviendrait {/, a}. On le dit plutôt que de le deviner.
+            raise ValueError("tenancy.public_paths : une liste de chemins est attendue, pas une chaîne")
+        public_paths = tuple(raw_public)
+        for pattern in public_paths:
+            if problem := public_path_problem(pattern):
+                raise ValueError(f"tenancy.public_paths : {problem}")
+        claim = d.get("tenant_claim")
+        if claim is not None and (not isinstance(claim, str) or not claim):
+            raise ValueError("tenancy.tenant_claim : un nom de claim non vide, ou rien")
         return TenancyConfig(
             enabled=d.get("enabled", False),
             header=d.get("header", "X-Tenant-ID"),
             subdomain=d.get("subdomain", False),
+            public_paths=public_paths,
+            tenant_claim=claim,
             default_tenant=d.get("default_tenant", "default"),
             isolate_cache=d.get("isolate_cache", True),
             isolate_db=d.get("isolate_db", True),

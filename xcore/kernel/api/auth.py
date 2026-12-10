@@ -80,20 +80,30 @@ def get_current_principal() -> AuthPayload | None:
     return _current_principal.get()
 
 
-def principal_tenant(payload: AuthPayload | None) -> str | None:
+def principal_tenant(payload: AuthPayload | None, claim: str | None = None) -> str | None:
     """
     Tenant déclaré par le principal authentifié, s'il existe : claim
     `tenant` dédié, à défaut `user.tenant`. None si absent; le code qui exige
     une portée tenant doit alors refuser la requête.
+
+    `claim` (`tenancy.tenant_claim`) nomme un AUTRE claim, lu à la racine puis
+    sous `user` — rien d'autre n'est tenté. Un fournisseur d'identité qui écrit
+    `tenant_id` était sinon refusé à chaque requête en `tenant_claim_required`,
+    sans qu'aucun réglage ne permette de le lui dire. Par défaut (None), le
+    comportement est inchangé.
     """
     if not isinstance(payload, dict) or not payload:
         return None
-    tenant = payload.get("tenant")
-    if not tenant:
-        user = payload.get("user")
-        if isinstance(user, dict):
-            tenant = user.get("tenant")
-    return tenant or None
+    names = (claim,) if claim else ("tenant",)
+    for name in names:
+        tenant = payload.get(name)
+        if not tenant:
+            user = payload.get("user")
+            if isinstance(user, dict):
+                tenant = user.get(name)
+        if tenant:
+            return tenant
+    return None
 
 
 async def resolve_principal_from_request(request: RequestAdapter) -> AuthPayload | None:

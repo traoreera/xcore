@@ -2,6 +2,11 @@
 
 Le header et le sous-domaine indiquent le tenant demandé, mais seul le claim
 du principal authentifié détermine le tenant effectif.
+
+Une application a toujours des routes qui ne PEUVENT pas exiger d'identité : la
+page de connexion (on n'a pas encore de jeton), les fichiers statiques de son
+interface, une URL signée. Elles se déclarent dans `tenancy.public_paths` ; tout
+le reste continue d'exiger un principal porteur d'un claim de tenant.
 """
 
 from __future__ import annotations
@@ -21,6 +26,27 @@ from .services import _current_tenant_id, _validate_tenant
 
 if TYPE_CHECKING:
     from ...configurations.sections import TenancyConfig
+
+
+def path_is_public(path: str, patterns: "tuple[str, ...] | list[str]") -> bool:
+    """Ce chemin de requête est-il couvert par un motif de `tenancy.public_paths` ?
+
+    Les motifs sont validés au chargement (`public_path_problem`) : chemin absolu, pas de « .. », étoile seulement
+    en fin de motif. Il reste à se défendre du CHEMIN DE LA REQUÊTE, qui vient du client : le serveur ASGI le rend
+    déjà décodé, si bien que « /desk/..%2f..%2fadmin » arrive en « /desk/../../admin » — il commence par « /desk/ »
+    et serait donc reconnu public alors que le routage l'enverrait ailleurs. Un chemin qui contient un segment « .. »
+    n'est donc jamais public, quel que soit le motif.
+    """
+    if not patterns or ".." in path.split("/"):
+        return False
+    for pattern in patterns:
+        if pattern.endswith("/*"):
+            # `/desk/*` couvre `/desk` et tout ce qui est dessous, jamais `/desktop`.
+            if path == pattern[:-2] or path.startswith(pattern[:-1]):
+                return True
+        elif path == pattern:
+            return True
+    return False
 
 
 class TenantMiddleware(BaseHTTPMiddleware):
@@ -66,17 +92,23 @@ class TenantMiddleware(BaseHTTPMiddleware):
                     },
                 )
 
+        public = path_is_public(request.url.path, self._cfg.public_paths)
+
         try:
             principal = await resolve_principal_from_request(request)
         except Exception:
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "error": "authentication_required",
-                    "detail": "Authentification requise.",
-                },
-            )
-        if principal is None:
+            # Un jeton illisible sur une route publique n'est pas une faute : la route n'en demandait pas.
+            if public:
+                principal = None
+            else:
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": "authentication_required",
+                        "detail": "Authentification requise.",
+                    },
+                )
+        if principal is None and not public:
             return JSONResponse(
                 status_code=401,
                 content={
@@ -86,10 +118,10 @@ class TenantMiddleware(BaseHTTPMiddleware):
             )
 
         try:
-            bound_tenant = principal_tenant(principal)
+            bound_tenant = principal_tenant(principal, self._cfg.tenant_claim)
         except (AttributeError, TypeError):
             bound_tenant = None
-        if bound_tenant is None:
+        if bound_tenant is None and not public:
             return JSONResponse(
                 status_code=403,
                 content={
@@ -97,6 +129,18 @@ class TenantMiddleware(BaseHTTPMiddleware):
                     "detail": "Le principal authentifié doit déclarer un tenant.",
                 },
             )
+        if bound_tenant is None:
+            # Route publique sans identité utilisable : la requête passe, SANS tenant. `tenant_authenticated` est
+            # faux et `tenant_id` vaut None — à la route de décider ce qu'elle sert. On ne retombe pas sur
+            # `default_tenant` : ce serait servir les données d'une organisation à un appel anonyme.
+            request.state.tenant_id = None
+            request.state.principal = None
+            request.state.tenant_authenticated = False
+            principal_token = _current_principal.set(None)
+            try:
+                return await call_next(request)
+            finally:
+                _current_principal.reset(principal_token)
         try:
             _validate_tenant(bound_tenant)
         except ValueError:

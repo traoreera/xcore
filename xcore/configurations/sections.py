@@ -318,9 +318,25 @@ class TenancyConfig:
     Configuration du système multi-tenant.
 
     enabled : active la tenancy (défaut : False). Si activée, chaque route HTTP
-        requiert un principal authentifié portant un claim `tenant` ou `user.tenant`.
+        requiert un principal authentifié portant un claim `tenant` ou `user.tenant`,
+        SAUF les chemins déclarés dans `public_paths`.
     header / subdomain : sélectionnent un tenant demandé, jamais une identité;
         toute valeur présente doit correspondre au claim authentifié.
+    public_paths : les chemins qui n'exigent PAS d'identité, alors même que la
+        tenancy est active. Sans eux, une application ne peut pas servir sa page
+        de connexion (on n'a pas encore de jeton), ses fichiers statiques ni une
+        URL signée : la tenancy exigeait un principal avant d'atteindre la route.
+        Un chemin absolu exact (`/auth/login`), ou un préfixe terminé par `/*`
+        (`/desk/*`, qui couvre aussi `/desk`). Un chemin public ne devient JAMAIS
+        authentifié d'office : si l'appel porte un jeton valide, le tenant est lié
+        comme d'habitude; sinon `tenant_id` vaut None et `tenant_authenticated`
+        est faux, et c'est à la route de décider. Un motif remontant (`..`) est
+        refusé au chargement, et un chemin de requête qui en contient n'est jamais
+        reconnu public (sinon `/public/../privé` passerait pour public).
+    tenant_claim : le nom du claim qui porte le tenant. None (défaut) garde le
+        comportement d'origine : claim `tenant`, à défaut `user.tenant`. Un hôte
+        dont le fournisseur d'identité nomme autrement (`tenant_id`) le déclare
+        ici, au lieu que chaque requête soit refusée en `tenant_claim_required`.
     default_tenant : tenant de compatibilité lorsque la tenancy est désactivée.
     isolate_cache : préfixe automatiquement les clés cache par tenant_id.
     isolate_db : applique un search_path limité au schéma tenant (PostgreSQL).
@@ -334,11 +350,32 @@ class TenancyConfig:
     enabled: bool = False
     header: str = "X-Tenant-ID"
     subdomain: bool = False
+    public_paths: tuple[str, ...] = ()
+    tenant_claim: str | None = None
     default_tenant: str = "default"
     isolate_cache: bool = True
     isolate_db: bool = True
     isolate_scheduler: bool = False
     enforce_ipc: bool = True
+
+
+def public_path_problem(pattern: object) -> str | None:
+    """Ce qui cloche dans un motif de `tenancy.public_paths`, ou None s'il est bon.
+
+    Refuser au CHARGEMENT plutôt qu'à la première requête : un motif qui ne correspond à rien laisserait la route
+    fermée sans le dire, et un motif trop large ouvrirait sans qu'on le voie. L'étoile n'est admise qu'en fin de
+    motif (`/desk/*`) : au milieu, elle demanderait un moteur de glob dont la portée se discute à chaque lecture.
+    """
+    if not isinstance(pattern, str) or not pattern:
+        return "doit être une chaîne non vide"
+    if not pattern.startswith("/"):
+        return f"« {pattern} » doit commencer par « / » (un chemin absolu)"
+    if ".." in pattern.split("/"):
+        return f"« {pattern} » ne peut pas contenir « .. »"
+    body = pattern[:-2] if pattern.endswith("/*") else pattern
+    if "*" in body:
+        return f"« {pattern} » : l'étoile n'est admise qu'en fin de motif, sous la forme « /préfixe/* »"
+    return None
 
 
 @dataclass

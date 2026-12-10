@@ -848,3 +848,199 @@ async def test_tenant_cache_get_or_set_isole_les_tenants():
     assert await b.get_or_set("k", vb) == "valeur-b"
     assert await a.get("k") == "valeur-a"
     assert await b.get("k") == "valeur-b"
+
+
+# ─────────────────────────────────────────────────────────────
+# tenancy.public_paths : les routes qui ne PEUVENT pas exiger d'identité
+#
+# Pourquoi ce bloc existe : avec `enabled: true`, le middleware exigeait un principal sur CHAQUE route, sans
+# exclusion possible. Une application ne pouvait donc pas servir sa page de connexion (on n'a pas encore de jeton),
+# les fichiers de son interface, ni une URL signée — toutes répondaient 401 avant d'atteindre la route. Mesuré sur un
+# hôte réel : `/auth/login` et les fichiers statiques du Desk, tous inaccessibles.
+# ─────────────────────────────────────────────────────────────
+
+
+class TestPathIsPublic:
+    def _match(self, path, patterns):
+        from xcore.kernel.tenancy.middleware import path_is_public
+
+        return path_is_public(path, patterns)
+
+    def test_exact_path(self):
+        assert self._match("/auth/login", ("/auth/login",))
+        assert not self._match("/auth/logout", ("/auth/login",))
+
+    def test_prefix_covers_the_prefix_itself_and_below(self):
+        assert self._match("/desk", ("/desk/*",))
+        assert self._match("/desk/", ("/desk/*",))
+        assert self._match("/desk/assets/app.js", ("/desk/*",))
+
+    def test_a_prefix_does_not_leak_to_a_sibling(self):
+        """`/desk/*` ne doit pas ouvrir `/desktop` : le préfixe garde sa barre."""
+        assert not self._match("/desktop", ("/desk/*",))
+        assert not self._match("/desktop/secret", ("/desk/*",))
+
+    def test_no_patterns_means_nothing_is_public(self):
+        assert not self._match("/auth/login", ())
+
+    def test_a_climbing_request_path_is_never_public(self):
+        """Le serveur ASGI rend le chemin DÉCODÉ : « /desk/..%2f..%2fadmin » arrive en « /desk/../../admin ».
+
+        Il commence par « /desk/ » et serait donc reconnu public, alors que le routage l'enverrait ailleurs. C'est la
+        requête qu'on refuse ici, pas le motif (celui-ci est validé au chargement).
+        """
+        assert not self._match("/desk/../../admin", ("/desk/*",))
+        assert not self._match("/desk/..", ("/desk/*",))
+        # Un segment qui CONTIENT deux points sans être « .. » reste légitime.
+        assert self._match("/desk/a..b", ("/desk/*",))
+
+
+class TestPublicPathProblem:
+    def _problem(self, pattern):
+        from xcore.configurations.sections import public_path_problem
+
+        return public_path_problem(pattern)
+
+    def test_a_good_pattern_has_no_problem(self):
+        assert self._problem("/auth/login") is None
+        assert self._problem("/desk/*") is None
+
+    def test_a_relative_pattern_is_refused(self):
+        assert "absolu" in (self._problem("auth/login") or "")
+
+    def test_a_climbing_pattern_is_refused(self):
+        assert ".." in (self._problem("/desk/../admin") or "")
+
+    def test_a_star_in_the_middle_is_refused(self):
+        """Une étoile au milieu demanderait un moteur de glob dont la portée se rediscute à chaque lecture."""
+        assert "étoile" in (self._problem("/a/*/b") or "")
+        assert "étoile" in (self._problem("/pre*") or "")
+
+    def test_an_empty_or_non_string_pattern_is_refused(self):
+        assert self._problem("") is not None
+        assert self._problem(None) is not None
+        assert self._problem(12) is not None
+
+
+class TestPublicPathsInTheMiddleware:
+    def _make_config(self, **kwargs):
+        from xcore.configurations.sections import TenancyConfig
+
+        return TenancyConfig(**kwargs)
+
+    async def _dispatch(self, path, principal, **cfg):
+        from starlette.requests import Request
+        from starlette.responses import Response
+        from xcore.kernel.tenancy.middleware import TenantMiddleware
+
+        scope = {
+            "type": "http",
+            "headers": [],
+            "server": ("app.example.com", 80),
+            "method": "GET",
+            "path": path,
+            "query_string": b"",
+            "root_path": "",
+        }
+        request = Request(scope)
+        seen = {}
+
+        async def call_next(req):
+            seen["tenant_id"] = getattr(req.state, "tenant_id", "ABSENT")
+            seen["authenticated"] = getattr(req.state, "tenant_authenticated", "ABSENT")
+            return Response("ok")
+
+        middleware = TenantMiddleware(
+            MagicMock(), config=self._make_config(enabled=True, **cfg)
+        )
+        with patch(
+            "xcore.kernel.tenancy.middleware.resolve_principal_from_request",
+            new=AsyncMock(return_value=principal),
+        ):
+            response = await middleware.dispatch(request, call_next)
+        return response, seen
+
+    @pytest.mark.asyncio
+    async def test_a_protected_path_still_demands_a_principal(self):
+        """La règle d'origine ne bouge pas : hors des chemins déclarés, pas d'identité, pas de requête."""
+        response, seen = await self._dispatch("/invoices", None, public_paths=("/auth/login",))
+        assert response.status_code == 401
+        assert seen == {}  # la route n'a jamais été atteinte
+
+    @pytest.mark.asyncio
+    async def test_a_public_path_passes_without_any_identity(self):
+        response, seen = await self._dispatch("/auth/login", None, public_paths=("/auth/login",))
+        assert response.status_code == 200
+        # Pas de repli sur `default_tenant` : ce serait servir les données d'une organisation à un appel anonyme.
+        assert seen["tenant_id"] is None
+        assert seen["authenticated"] is False
+
+    @pytest.mark.asyncio
+    async def test_a_public_path_with_a_valid_token_is_bound_as_usual(self):
+        """Public ne veut pas dire anonyme : si l'appel porte un jeton utilisable, le tenant est lié normalement."""
+        response, seen = await self._dispatch(
+            "/desk/config.json", {"tenant": "acme"}, public_paths=("/desk/*",)
+        )
+        assert response.status_code == 200
+        assert seen["tenant_id"] == "acme"
+        assert seen["authenticated"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_public_path_survives_an_unreadable_token(self):
+        """Un jeton illisible sur une route publique n'est pas une faute : la route n'en demandait pas."""
+        from starlette.requests import Request
+        from starlette.responses import Response
+        from xcore.kernel.tenancy.middleware import TenantMiddleware
+
+        scope = {
+            "type": "http", "headers": [], "server": ("app.example.com", 80),
+            "method": "GET", "path": "/auth/login", "query_string": b"", "root_path": "",
+        }
+        request = Request(scope)
+
+        async def call_next(req):
+            return Response("ok")
+
+        middleware = TenantMiddleware(
+            MagicMock(), config=self._make_config(enabled=True, public_paths=("/auth/login",))
+        )
+        with patch(
+            "xcore.kernel.tenancy.middleware.resolve_principal_from_request",
+            new=AsyncMock(side_effect=RuntimeError("jeton illisible")),
+        ):
+            assert (await middleware.dispatch(request, call_next)).status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_a_climbing_path_does_not_borrow_a_public_prefix(self):
+        """Le garde-fou du chemin remontant, vu depuis le middleware : la requête est refusée, pas servie."""
+        response, _ = await self._dispatch(
+            "/desk/../../invoices", None, public_paths=("/desk/*",)
+        )
+        assert response.status_code == 401
+
+
+class TestTenantClaimName:
+    """`tenancy.tenant_claim` : un fournisseur d'identité qui écrit `tenant_id` était refusé à chaque requête."""
+
+    def _tenant(self, payload, claim=None):
+        from xcore.kernel.api.auth import principal_tenant
+
+        return principal_tenant(payload, claim)
+
+    def test_the_default_is_unchanged(self):
+        assert self._tenant({"tenant": "acme"}) == "acme"
+        assert self._tenant({"user": {"tenant": "acme"}}) == "acme"
+        assert self._tenant({"tenant_id": "acme"}) is None
+
+    def test_a_named_claim_is_read_at_the_root_and_under_user(self):
+        assert self._tenant({"tenant_id": "acme"}, "tenant_id") == "acme"
+        assert self._tenant({"user": {"tenant_id": "acme"}}, "tenant_id") == "acme"
+
+    def test_a_named_claim_does_not_fall_back_to_tenant(self):
+        """Nommer un claim, c'est dire LEQUEL : en lire un autre en secours cacherait une erreur de configuration."""
+        assert self._tenant({"tenant": "acme"}, "tenant_id") is None
+
+    def test_nothing_usable_is_none(self):
+        assert self._tenant(None, "tenant_id") is None
+        assert self._tenant({}, "tenant_id") is None
+        assert self._tenant({"tenant_id": ""}, "tenant_id") is None
