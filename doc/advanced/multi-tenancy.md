@@ -23,9 +23,11 @@ Xcore provides tenant-aware service wrappers and request context propagation for
 Tenant-aware wrappers apply the current request's scope to the supported database, cache, and scheduler operations. Application code must use those scoped interfaces; directly accessing host-level services is outside the wrapper guarantee.
 
 #### Authenticated tenant binding
-When tenancy is enabled, every HTTP request handled by the Xcore application must resolve to an authenticated principal with a valid `tenant` or `user.tenant` claim. `X-Tenant-ID` and the optional subdomain are only requested-tenant selectors: if either selector is present, it must match the authenticated claim. They never establish identity by themselves.
+When tenancy is enabled, every HTTP request handled by the Xcore application must resolve to an authenticated principal with a valid `tenant` or `user.tenant` claim — except for the paths listed in `public_paths`. `X-Tenant-ID` and the optional subdomain are only requested-tenant selectors: if either selector is present, it must match the authenticated claim. They never establish identity by themselves.
 
 An absent principal is rejected with `401`; a principal without a tenant claim or a selector mismatch is rejected with `403`; malformed tenant values are rejected with `400`. There is no implicit default-tenant fallback while tenancy is enabled.
+
+If your identity provider names the claim differently — `tenant_id`, say — set `tenant_claim` instead of patching the provider. Without it, every request from such a provider is rejected with `403 tenant_claim_required`, because only `tenant` and `user.tenant` are read by default.
 
 ```mermaid
 sequenceDiagram
@@ -58,16 +60,25 @@ tenancy:
   subdomain: true          # (2)!
   default_tenant: "default" # (3)!
 
-  isolate_db: true         # (4)!
-  isolate_cache: true      # (5)!
+  public_paths:            # (4)!
+    - /auth/login
+    - /auth/register
+    - /desk/*
+
+  tenant_claim: tenant_id  # (5)!
+
+  isolate_db: true         # (6)!
+  isolate_cache: true      # (7)!
   isolate_scheduler: false
 ```
 
 1.  Treat `X-Tenant-ID` as an optional selector and require it to match the authenticated claim.
 2.  Treat the subdomain (`acme.myapp.com` → `acme`) as another optional selector, not identity.
 3.  Compatibility default used when tenancy is disabled; it is not a fallback when enabled.
-4.  Enable PostgreSQL `search_path` isolation.
-5.  Enable automatic key prefixing for Redis/Memory cache.
+4.  Paths that do **not** require identity, even with tenancy enabled: a sign-in endpoint (no token exists yet), static UI files, a signed download URL. Exact path, or a prefix ending in `/*` (`/desk/*` also covers `/desk`, never `/desktop`). Empty by default — nothing is public unless you say so.
+5.  The claim holding the tenant. Omit it to keep the default (`tenant`, then `user.tenant`).
+6.  Enable PostgreSQL `search_path` isolation.
+7.  Enable automatic key prefixing for Redis/Memory cache.
 
 #### 2. Writing Tenant-Aware Logic
 In your plugin, you don't need to do anything special. The `db` and `cache` services are already wrapped for the current tenant.
@@ -106,7 +117,11 @@ When `isolate_cache` is `true`, the `CacheService` wraps the backend and prefixe
 If `isolate_scheduler` is `true`, job IDs are prefixed with the tenant ID. This allows multiple tenants to schedule jobs with the same logical ID (e.g., `daily_report`) without collision.
 
 #### Routes, IPC, and plugin trust
-- By default, no HTTP route is exempt from tenant authentication while tenancy is enabled. This includes host endpoints and custom plugin routes. There is no built-in route-level exemption; public/non-tenant routes must be deliberately mounted outside the tenant middleware or use a separately implemented and reviewed exception. Never treat a header or subdomain as proof of identity.
+- By default, no HTTP route is exempt from tenant authentication while tenancy is enabled. This includes host endpoints and custom plugin routes. Never treat a header or subdomain as proof of identity.
+- Routes that *cannot* require identity — a sign-in endpoint, static UI files, a signed URL — are declared in `tenancy.public_paths`. This is the only built-in exemption, it is empty by default, and it is a list of paths you write down: there is no automatic detection and no wildcard that opens everything.
+  - A public path is **not** an authenticated path. With no usable token the request reaches the route with `request.state.tenant_id` set to `None` and `tenant_authenticated` false; it never falls back to `default_tenant`, which would serve one organisation's data to an anonymous caller. With a usable token the tenant is bound exactly as on any other route, so a public route can still know who is calling.
+  - Matching is deliberately narrow: an exact path, or a prefix ending in `/*`. A `*` anywhere else is rejected when the configuration loads, as is a pattern containing `..`. A **request** path containing a `..` segment is never considered public, because ASGI servers hand over an already-decoded path and `/desk/..%2f..%2fadmin` would otherwise borrow the `/desk/*` exemption while routing elsewhere.
+  - Prefer the narrowest prefix that works, and never list a path that reads or writes tenant data.
 - IPC clients must send credentials accepted by the configured `AuthBackend`, yielding a principal with a tenant claim. `X-Plugin-Key` authenticates the plugin API key only; it does not bind a caller to a tenant.
 - Trusted Python plugins execute as trusted application code. Tenant-aware wrappers reduce accidental bypasses but are not a sandbox; do not load untrusted Python plugins in-process or expose raw service handles to them.
 
@@ -120,6 +135,8 @@ If `isolate_scheduler` is `true`, job IDs are prefixed with the tenant ID. This 
 | `enabled` | `false` | Requires an authenticated principal with a valid tenant claim when enabled. |
 | `header` | `"X-Tenant-ID"` | Optional requested-tenant header, checked against the authenticated claim. |
 | `subdomain` | `false` | If `true`, uses the first host label as a requested tenant, checked against the claim. |
+| `public_paths` | `()` | Paths exempt from the identity requirement: exact path, or a prefix ending in `/*`. Empty by default. A request path containing a `..` segment is never public. |
+| `tenant_claim` | `None` | Name of the claim holding the tenant, read at the root then under `user`. `None` keeps `tenant`, then `user.tenant`. Naming a claim does not fall back to the defaults. |
 | `default_tenant`| `"default"` | Compatibility tenant when tenancy is disabled; never an enabled-mode identity fallback. |
 
 ---

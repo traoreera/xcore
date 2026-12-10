@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`tenancy.public_paths`** — les routes qui ne PEUVENT pas exiger d'identité se déclarent enfin. La rupture de 2.11 (« toutes les routes HTTP exigent un principal authentifié ») ne laissait aucune échappatoire : une application ne pouvait plus servir sa page de connexion, où l'on n'a par définition pas encore de jeton, ni les fichiers statiques de son interface, ni une URL signée — toutes répondaient `401` avant d'atteindre la route. Mesuré sur un hôte réel : `/auth/login` et l'interface entière inaccessibles.
+  - Un chemin absolu exact (`/auth/login`), ou un préfixe terminé par `/*` (`/desk/*`, qui couvre aussi `/desk`, jamais `/desktop`). Vide par défaut : rien n'est public sans l'écrire.
+  - Public ne veut pas dire authentifié : sans jeton utilisable la requête atteint la route avec `tenant_id = None` et `tenant_authenticated` faux — **jamais** un repli sur `default_tenant`, qui servirait les données d'une organisation à un appel anonyme. Avec un jeton utilisable, le tenant est lié comme partout ailleurs.
+  - Une étoile ailleurs qu'en fin de motif, ou un motif contenant `..`, est refusé au CHARGEMENT. Et un chemin de REQUÊTE contenant un segment `..` n'est jamais reconnu public : les serveurs ASGI rendent le chemin déjà décodé, si bien que `/desk/..%2f..%2fadmin` emprunterait sinon l'exemption de `/desk/*` tout en étant routé ailleurs.
+- **`tenancy.tenant_claim`** — le nom du claim qui porte le tenant. Jusqu'ici seuls `tenant` et `user.tenant` étaient lus : un fournisseur d'identité qui écrit `tenant_id` voyait chaque requête refusée en `403 tenant_claim_required`, sans réglage pour le lui dire. `None` (défaut) garde le comportement d'origine ; nommer un claim ne retombe pas sur les défauts, pour qu'une erreur de configuration se voie.
+
 ## [2.11.0] - 2026-12-09
 
 ### Security

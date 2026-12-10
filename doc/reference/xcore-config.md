@@ -125,6 +125,8 @@ Configure multi-tenant isolation strategies.
 | `enabled` | `bool`| `false` | Enable/disable multi-tenancy. |
 | `header` | `str` | `"X-Tenant-ID"`| HTTP header for tenant extraction. |
 | `subdomain`| `bool`| `false` | Extract tenant from subdomain. |
+| `public_paths`| `list[str]`| `[]` | Paths exempt from the identity requirement (sign-in, static files, signed URLs): exact path, or a prefix ending in `/*`. See [Multi-Tenancy](../advanced/multi-tenancy.md). |
+| `tenant_claim`| `str`| *(none)* | Claim holding the tenant. Unset reads `tenant`, then `user.tenant`. |
 | `isolate_db`| `bool`| `true` | PostgreSQL schema isolation. |
 | `isolate_cache`| `bool`| `true` | Key prefixing isolation. |
 | `enforce_ipc`| `bool`| `true` | Verify caller authorization on every call. |
