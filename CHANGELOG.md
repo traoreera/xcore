@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.2] - 2026-12-10
+
+Première version à porter `tenancy.public_paths`. Le tag `v2.11.1` n'a jamais abouti et reste sur un commit non publiable — les règles du dépôt interdisant de déplacer un tag, le correctif sort sous le numéro suivant.
+
+### Fixed
+- **CI** : `black xcore/ --check` échouait sur `kernel/api/auth.py` et `configurations/loader.py`. Le job « Lint & Style » passant avant les autres, tests, audit de sécurité et build étaient SAUTÉS — toute la CI tombait en vingt secondes, et avec elle le tag `v2.11.1`.
+- **Release** : la garde « Check tag matches pyproject.toml version » refusait `v2.11.1` parce que `pyproject.toml` annonçait encore 2.11.0.
+
 ### Added
 - **`tenancy.public_paths`** — les routes qui ne PEUVENT pas exiger d'identité se déclarent enfin. La rupture de 2.11 (« toutes les routes HTTP exigent un principal authentifié ») ne laissait aucune échappatoire : une application ne pouvait plus servir sa page de connexion, où l'on n'a par définition pas encore de jeton, ni les fichiers statiques de son interface, ni une URL signée — toutes répondaient `401` avant d'atteindre la route. Mesuré sur un hôte réel : `/auth/login` et l'interface entière inaccessibles.
   - Un chemin absolu exact (`/auth/login`), ou un préfixe terminé par `/*` (`/desk/*`, qui couvre aussi `/desk`, jamais `/desktop`). Vide par défaut : rien n'est public sans l'écrire.
