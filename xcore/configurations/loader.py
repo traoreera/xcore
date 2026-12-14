@@ -464,7 +464,7 @@ class ConfigLoader:
     @staticmethod
     def _parse_marketplace(d: dict) -> MarketplaceConfig:
         return MarketplaceConfig(
-            url=d.get("url", "https://marketplace.xcore.dev"),
+            url=d.get("url", "https://marketplace.xcorehub.dev"),
             api_key=d.get("api_key", ""),
             timeout=d.get("timeout", 10),
             cache_ttl=d.get("cache_ttl", 300),

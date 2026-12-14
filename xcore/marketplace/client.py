@@ -1,20 +1,27 @@
 """
-marketplace/client.py — Client HTTP générique pour le marketplace xcore.
+marketplace/client.py — Client HTTP du marketplace xcore (xcore-team/marketplace).
 
-Configuration dans xcore.yaml :
+Configuration dans integration.yaml :
     marketplace:
-      url: https://marketplace.xcore.dev   # URL de base de l'API
-      api_key: ${XCORE_MARKETPLACE_KEY}    # clé API optionnelle
-      timeout: 10                          # timeout en secondes
-      cache_ttl: 300                       # cache local en secondes
+      url: https://marketplace.xcorehub.dev   # origine du marketplace
+      api_key: ${XCORE_MARKETPLACE_KEY}       # clé xdk_… (xcli login / devkeys)
+      timeout: 10                             # timeout en secondes
+      cache_ttl: 300                          # cache local du catalogue
 
-Contrat API attendu (REST JSON) :
-    GET  /plugins                     → liste paginée
-    GET  /plugins/trending            → plugins populaires
-    GET  /plugins/search?q=<query>    → recherche
-    GET  /plugins/<name>              → détails
-    POST /plugins/<name>/rate         → noter { score: 1-5 }
-    GET  /plugins/<name>/versions     → versions disponibles
+Contrat réel (les deux catalogues ont la même forme) :
+    plugins  : /app/marketplace/plugins
+    services : /app/xservices/services
+
+    GET  {catalog}?limit&offset&search&sort    → catalogue (public)
+    GET  {catalog}/{slug}                      → détail + versions (public)
+    GET  {catalog}/{slug}/updates?current=X    → état de mise à jour (X-API-Key)
+    POST {catalog}/updates                     → vérification groupée (X-API-Key)
+
+La clé part dans `X-API-Key` (jamais en `Authorization: Bearer`, que le
+marketplace interprète comme un JWT utilisateur). Les vérifications de mise à
+jour ne sont jamais mises en cache : un retrait (yank) doit se voir aussitôt.
+Le téléchargement lui-même (signé HMAC, empreinte vérifiée) relève de xcli /
+xcore-agent : `GET {catalog}/{slug}/install`.
 """
 
 from __future__ import annotations
@@ -24,20 +31,28 @@ import time
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from ..kernel.observability import get_logger
 
 logger = get_logger("xcore.marketplace.client")
 
-DEFAULT_URL = "https://marketplace.xcore.dev"
+DEFAULT_URL = "https://marketplace.xcorehub.dev"
 DEFAULT_TIMEOUT = 10
 CACHE_DIR = Path.home() / ".xcore" / "marketplace_cache"
 
 
+CATALOGS = {
+    "plugin": "/app/marketplace/plugins",
+    "service": "/app/xservices/services",
+}
+
+
 class MarketplaceError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class MarketplaceClient:
@@ -51,10 +66,10 @@ class MarketplaceClient:
         client = MarketplaceClient(config)
 
         plugins = await client.list_plugins()
-        trending = await client.trending()
         results = await client.search("auth")
         plugin = await client.get_plugin("auth")
-        await client.rate_plugin("auth", score=5)
+        state = await client.check_update("auth", current="1.2.0")
+        states = await client.check_updates({"auth": "1.2.0"}, kind="plugin")
     """
 
     def __init__(self, config) -> None:
@@ -69,39 +84,126 @@ class MarketplaceClient:
 
     # ── API publique ──────────────────────────────────────────
 
-    async def list_plugins(self, page: int = 1, per_page: int = 20) -> list[dict]:
-        """Liste tous les plugins du marketplace."""
-        return await self._get(
-            f"/plugins?page={page}&per_page={per_page}", cache_key="list"
-        )
-
-    async def trending(self, limit: int = 10) -> list[dict]:
-        """Retourne les plugins populaires."""
-        return await self._get(f"/plugins/trending?limit={limit}", cache_key="trending")
-
-    async def search(self, query: str) -> list[dict]:
-        """Recherche des plugins par nom, description ou auteur."""
-        q = urlencode({"q": query})
-        return await self._get(f"/plugins/search?{q}", cache_key=f"search_{query}")
-
-    async def get_plugin(self, name: str) -> dict | None:
-        """Retourne les détails d'un plugin ou None s'il n'existe pas."""
+    @staticmethod
+    def _catalog(kind: str) -> str:
         try:
-            return await self._get(f"/plugins/{name}", cache_key=f"plugin_{name}")
-        except MarketplaceError:
-            return None
+            return CATALOGS[kind]
+        except KeyError:
+            raise ValueError(
+                f"Catalogue inconnu : {kind!r} (attendu : {', '.join(CATALOGS)})"
+            ) from None
 
-    async def get_versions(self, name: str) -> list[dict]:
-        """Retourne toutes les versions disponibles d'un plugin."""
-        return await self._get(
-            f"/plugins/{name}/versions", cache_key=f"versions_{name}"
+    async def list_plugins(
+        self,
+        page: int = 1,
+        per_page: int = 20,
+        *,
+        search: str | None = None,
+        sort: str = "newest",
+        kind: str = "plugin",
+    ) -> list[dict]:
+        """Une page du catalogue (éléments publiés et visibles)."""
+        per_page = max(1, min(per_page, 100))
+        params = {
+            "limit": per_page,
+            "offset": (max(page, 1) - 1) * per_page,
+            "sort": sort,
+        }
+        if search:
+            params["search"] = search
+        data = await self._get(
+            f"{self._catalog(kind)}?{urlencode(params)}",
+            cache_key=f"{kind}_list_{urlencode(params)}",
         )
+        # Plugins : {items, total, …} ; services : liste brute.
+        return data.get("items", []) if isinstance(data, dict) else list(data or [])
+
+    async def trending(self, limit: int = 10, *, kind: str = "plugin") -> list[dict]:
+        """Les plus téléchargés (plugins) ou installés (services)."""
+        sort = "downloads" if kind == "plugin" else "installs"
+        return await self.list_plugins(1, limit, sort=sort, kind=kind)
+
+    async def search(self, query: str, *, kind: str = "plugin") -> list[dict]:
+        """Recherche par nom ou description."""
+        return await self.list_plugins(1, 50, search=query, kind=kind)
+
+    async def get_plugin(self, name: str, *, kind: str = "plugin") -> dict | None:
+        """Détail (avec versions et latest_version), ou None s'il n'existe pas
+        ou n'est pas visible. Toute autre erreur est propagée."""
+        try:
+            return await self._get(
+                f"{self._catalog(kind)}/{quote(name, safe='')}",
+                cache_key=f"{kind}_{name}",
+            )
+        except MarketplaceError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    async def get_versions(self, name: str, *, kind: str = "plugin") -> list[dict]:
+        """Versions publiées (avec publish_status, is_yanked, merkle_root)."""
+        detail = await self.get_plugin(name, kind=kind)
+        return list((detail or {}).get("versions") or [])
+
+    async def check_update(
+        self, name: str, current: str | None = None, *, kind: str = "plugin"
+    ) -> dict | None:
+        """État de mise à jour d'un élément installé — jamais mis en cache.
+
+        Renvoie notamment latest_version, latest_merkle_root (empreinte que
+        le code installé doit avoir), update_available, must_update (version
+        installée retirée) et downgrade. None si inconnu ou inaccessible.
+        """
+        self._require_api_key()
+        path = f"{self._catalog(kind)}/{quote(name, safe='')}/updates"
+        if current:
+            path += "?" + urlencode({"current": current})
+        try:
+            return await self._get(path)
+        except MarketplaceError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    async def check_updates(
+        self, installed: dict[str, str | None], *, kind: str = "plugin"
+    ) -> list[dict]:
+        """Vérification groupée {slug: version installée} — jamais mise en cache.
+
+        Une entrée inaccessible porte `error` ("forbidden" / "not_found").
+        """
+        self._require_api_key()
+        key = "plugins" if kind == "plugin" else "services"
+        items = [
+            {"slug": slug, "version": version} for slug, version in installed.items()
+        ]
+        results: list[dict] = []
+        for start in range(0, len(items), 100):
+            body = {key: items[start : start + 100]}
+            data = await self._post(f"{self._catalog(kind)}/updates", body)
+            results.extend(data.get(key, []))
+        return results
 
     async def rate_plugin(self, name: str, score: int) -> dict:
-        """Note un plugin (score entre 1 et 5)."""
+        """Non disponible avec une clé API.
+
+        La notation (POST {catalog}/{slug}/ratings) exige une session
+        utilisateur (JWT), qu'un runtime ne détient pas : noter un plugin se
+        fait depuis l'interface web du marketplace.
+        """
         if not 1 <= score <= 5:
             raise ValueError(f"Score invalide : {score}. Valeurs : 1-5")
-        return await self._post(f"/plugins/{name}/rate", {"score": score})
+        raise MarketplaceError(
+            "La notation exige une session utilisateur du marketplace : "
+            "notez ce plugin depuis l'interface web."
+        )
+
+    def _require_api_key(self) -> None:
+        if not self._api_key:
+            raise MarketplaceError(
+                "marketplace.api_key manquante : les vérifications de mise à jour "
+                "exigent une clé API (xcli login)."
+            )
 
     # ── HTTP ──────────────────────────────────────────────────
 
@@ -164,7 +266,7 @@ class MarketplaceClient:
             with urlopen(req, timeout=self._timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except HTTPError as e:
-            raise MarketplaceError(f"HTTP {e.code} : {url}") from e
+            raise MarketplaceError(f"HTTP {e.code} : {url}", status=e.code) from e
         except URLError as e:
             raise MarketplaceError(f"Connection failed: {e.reason}") from e
         except Exception as e:
@@ -189,14 +291,14 @@ class MarketplaceClient:
             with urlopen(req, timeout=self._timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except HTTPError as e:
-            raise MarketplaceError(f"HTTP {e.code} : {url}") from e
+            raise MarketplaceError(f"HTTP {e.code} : {url}", status=e.code) from e
         except URLError as e:
             raise MarketplaceError(f"Connection failed: {e.reason}") from e
 
     def _headers(self) -> dict:
-        h = {"Accept": "application/json", "User-Agent": "xcore-cli/2.0"}
+        h = {"Accept": "application/json", "User-Agent": "xcore-runtime"}
         if self._api_key:
-            h["Authorization"] = f"Bearer {self._api_key}"
+            h["X-API-Key"] = self._api_key
         return h
 
     # ── Cache local ───────────────────────────────────────────

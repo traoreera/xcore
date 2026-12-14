@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **`hash_tree` — empreinte d'intégrité stricte** (`xcore.kernel.security`). `hash_dir` ne hache que le NOM des fichiers, pas leur chemin, et ignore `.pyc`, fichiers cachés, `*.md`, `*.log`, `*.tmp` : déplacer un fichier, ou déposer un bytecode importable (`.pyc` sans source, `__pycache__` « unchecked-hash » PEP 552), ne la changeait pas. Le marketplace s'en servait pour vérifier qu'un code installé est celui qu'il a validé.
+  - `hash_tree(dir)` couvre chemin relatif + contenu de chaque fichier (seul `.git/` est exclu), liens symboliques hachés par leur cible sans être suivis, champs préfixés par leur longueur. Format `tree1-sha256:<hex>` : l'empreinte nomme son algorithme.
+  - `verify_tree(dir, expected)` compare en temps constant et accepte encore une empreinte héritée `hash_dir` (sans préfixe) pour les artefacts déjà émis.
+  - `hash_dir` est inchangé (signatures existantes) et documenté comme non suffisant pour l'intégrité.
+
+### Changed
+- **`MarketplaceClient` aligné sur le vrai marketplace** (xcore-team/marketplace). Il visait un contrat qui n'existe pas (`/plugins/trending`, `/plugins/search`, `/plugins/<name>/versions`, `/plugins/<name>/rate`) et envoyait la clé en `Authorization: Bearer`, que le marketplace lit comme un JWT utilisateur.
+  - Chemins `/app/marketplace/plugins` et `/app/xservices/services` (`kind="plugin" | "service"`), clé en `X-API-Key`.
+  - Nouveaux `check_update(slug, current)` et `check_updates({slug: version})` (endpoints `/updates`, jamais mis en cache) : dernière version installable, empreinte attendue, version installée retirée (`must_update`).
+  - `get_plugin` ne renvoie `None` que sur 404 ; les autres erreurs remontent (`MarketplaceError.status`).
+  - `rate_plugin` lève `MarketplaceError` : la notation exige une session utilisateur, pas une clé API.
+  - URL par défaut : `https://marketplace.xcorehub.dev`.
+
 ## [2.11.2] - 2026-12-10
 
 Première version à porter `tenancy.public_paths`. Le tag `v2.11.1` n'a jamais abouti et reste sur un commit non publiable — les règles du dépôt interdisant de déplacer un tag, le correctif sort sous le numéro suivant.
