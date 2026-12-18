@@ -758,8 +758,9 @@ class TestMarketplaceClientCoverage:
         config.raw = {"marketplace": {"url": "http://localhost:9000", "api_key": "secret"}}
         client = MarketplaceClient(config)
         h = client._headers()
-        assert "Authorization" in h
-        assert "secret" in h["Authorization"]
+        # La clé part en X-API-Key : un Bearer serait lu comme un JWT utilisateur.
+        assert h["X-API-Key"] == "secret"
+        assert "Authorization" not in h
 
     def test_headers_without_api_key(self):
         client = self._make_client()
