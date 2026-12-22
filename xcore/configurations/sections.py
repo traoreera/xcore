@@ -470,13 +470,13 @@ class MarketplaceConfig:
 
     Dans xcore.yaml :
         marketplace:
-          url: https://marketplace.xcore.dev
+          url: https://marketplace.xcorehub.dev
           api_key: ${XCORE_MARKETPLACE_KEY}
           timeout: 10
           cache_ttl: 300
     """
 
-    url: str = "https://marketplace.xcore.dev"
+    url: str = "https://marketplace.xcorehub.dev"
     api_key: str = ""
     timeout: int = 10
     cache_ttl: int = 300

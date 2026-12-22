@@ -62,7 +62,7 @@ class TestMarketplaceClientInit:
         with patch.object(Path, "mkdir"):
             with patch.object(Path, "chmod"):
                 client = MarketplaceClient(_Cfg())
-        assert "xcore.dev" in client._base_url
+        assert "xcorehub.dev" in client._base_url
 
     def test_init_rejects_plain_http(self, tmp_path):
         """http:// exposerait la clé API en clair — refusé hors loopback."""
@@ -160,8 +160,8 @@ class TestHeaders:
     def test_headers_with_api_key(self, tmp_path):
         client = _make_simple_client(tmp_path, api_key="my-key")
         headers = client._headers()
-        assert "Authorization" in headers
-        assert "my-key" in headers["Authorization"]
+        assert headers["X-API-Key"] == "my-key"
+        assert "Authorization" not in headers
 
     def test_headers_without_api_key(self, tmp_path):
         client = _make_simple_client(tmp_path, api_key="")
@@ -265,19 +265,27 @@ class TestPublicAPI:
             await client.rate_plugin("auth", score=6)
 
     @pytest.mark.asyncio
-    async def test_rate_plugin_valid_score(self, tmp_path):
+    async def test_rate_plugin_requires_user_session(self, tmp_path):
+        # La notation exige un JWT utilisateur : impossible avec une clé API.
         client = _make_simple_client(tmp_path)
-        with patch.object(client, "_post", return_value={"status": "ok"}) as mock_post:
-            result = await client.rate_plugin("auth", score=5)
-            mock_post.assert_called_once()
-        assert result["status"] == "ok"
+        with patch.object(client, "_post") as mock_post:
+            with pytest.raises(MarketplaceError, match="session utilisateur"):
+                await client.rate_plugin("auth", score=5)
+            mock_post.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_get_plugin_returns_none_on_error(self, tmp_path):
         client = _make_simple_client(tmp_path)
-        with patch.object(client, "_get", side_effect=MarketplaceError("not found")):
+        with patch.object(client, "_get", side_effect=MarketplaceError("not found", status=404)):
             result = await client.get_plugin("unknown")
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_get_plugin_propagates_other_errors(self, tmp_path):
+        client = _make_simple_client(tmp_path)
+        with patch.object(client, "_get", side_effect=MarketplaceError("boom", status=500)):
+            with pytest.raises(MarketplaceError):
+                await client.get_plugin("auth")
 
     @pytest.mark.asyncio
     async def test_list_plugins(self, tmp_path):
@@ -306,7 +314,82 @@ class TestPublicAPI:
     async def test_get_versions(self, tmp_path):
         client = _make_simple_client(tmp_path)
         with patch.object(
-            client, "_get", return_value=[{"version": "1.0"}]
+            client, "_get", return_value={"slug": "auth", "versions": [{"version": "1.0"}]}
         ) as mock_get:
             result = await client.get_versions("auth")
         assert result[0]["version"] == "1.0"
+        assert mock_get.call_args.args[0] == "/app/marketplace/plugins/auth"
+
+
+class TestRealContract:
+    """Chemins et formes du vrai marketplace (xcore-team/marketplace)."""
+
+    @pytest.mark.asyncio
+    async def test_list_plugins_paths_and_items(self, tmp_path):
+        client = _make_simple_client(tmp_path)
+        with patch.object(client, "_get", return_value={"items": [{"slug": "a"}], "total": 1}) as g:
+            result = await client.list_plugins(page=2, per_page=10, search="auth")
+        assert result == [{"slug": "a"}]
+        path = g.call_args.args[0]
+        assert path.startswith("/app/marketplace/plugins?")
+        assert "offset=10" in path and "limit=10" in path and "search=auth" in path
+
+    @pytest.mark.asyncio
+    async def test_services_catalog_returns_plain_list(self, tmp_path):
+        client = _make_simple_client(tmp_path)
+        with patch.object(client, "_get", return_value=[{"slug": "cache"}]) as g:
+            result = await client.trending(limit=3, kind="service")
+        assert result == [{"slug": "cache"}]
+        assert g.call_args.args[0].startswith("/app/xservices/services?")
+        assert "sort=installs" in g.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_unknown_catalog(self, tmp_path):
+        client = _make_simple_client(tmp_path)
+        with pytest.raises(ValueError, match="Catalogue inconnu"):
+            await client.list_plugins(kind="widget")
+
+    @pytest.mark.asyncio
+    async def test_check_update_is_never_cached(self, tmp_path):
+        client = _make_simple_client(tmp_path)
+        with patch.object(client, "_get", return_value={"update_available": True}) as g:
+            result = await client.check_update("auth", current="1.0.0")
+        assert result == {"update_available": True}
+        assert g.call_args.args[0] == "/app/marketplace/plugins/auth/updates?current=1.0.0"
+        assert g.call_args.kwargs.get("cache_key") is None
+
+    @pytest.mark.asyncio
+    async def test_check_update_unknown_returns_none(self, tmp_path):
+        client = _make_simple_client(tmp_path)
+        with patch.object(client, "_get", side_effect=MarketplaceError("nf", status=404)):
+            assert await client.check_update("nope") is None
+
+    @pytest.mark.asyncio
+    async def test_check_update_requires_api_key(self, tmp_path):
+        client = _make_simple_client(tmp_path, api_key="")
+        with pytest.raises(MarketplaceError, match="api_key"):
+            await client.check_update("auth")
+
+    @pytest.mark.asyncio
+    async def test_check_updates_batches_by_100(self, tmp_path):
+        client = _make_simple_client(tmp_path)
+        calls = []
+
+        async def fake_post(path, body):
+            calls.append((path, body))
+            return {"services": [{"slug": i["slug"]} for i in body["services"]]}
+
+        installed = {f"s{i}": "1.0.0" for i in range(150)}
+        with patch.object(client, "_post", side_effect=fake_post):
+            result = await client.check_updates(installed, kind="service")
+        assert len(result) == 150
+        assert [c[0] for c in calls] == ["/app/xservices/services/updates"] * 2
+        assert [len(c[1]["services"]) for c in calls] == [100, 50]
+
+    def test_http_error_carries_status(self, tmp_path):
+        client = _make_simple_client(tmp_path)
+        err = HTTPError("u", 409, "Conflict", {}, None)
+        with patch("xcore.marketplace.client.urlopen", side_effect=err):
+            with pytest.raises(MarketplaceError) as exc:
+                client._http_get("https://mp.example.com/x")
+        assert exc.value.status == 409
