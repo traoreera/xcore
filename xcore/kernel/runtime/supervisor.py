@@ -15,9 +15,11 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..context import KernelContext
 
+from ..api.auth import _current_principal
 from ..observability import get_logger
 from ..permissions.engine import PermissionEngine
 from ..sandbox.limits import RateLimiterRegistry
+from ..tenancy.services import _current_tenant_id
 from .loader import PluginLoader
 from .middlewares import (
     ActionPermissionMiddleware,
@@ -344,9 +346,15 @@ class PluginSupervisor:
         }
         self._ipc_audit.append(entry)
 
-        stats = self._ipc_stats.setdefault(
-            plugin_name, {"calls": 0, "errors": 0, "total_duration_ms": 0.0}
-        )
+        # `get` puis création : `setdefault(k, {...})` construisait le dict par
+        # défaut à CHAQUE appel, y compris quand l'entrée existait déjà.
+        stats = self._ipc_stats.get(plugin_name)
+        if stats is None:
+            stats = self._ipc_stats[plugin_name] = {
+                "calls": 0,
+                "errors": 0,
+                "total_duration_ms": 0.0,
+            }
         stats["calls"] += 1
         stats["total_duration_ms"] += duration_ms
         if status == "error":
@@ -356,16 +364,14 @@ class PluginSupervisor:
         self, plugin_name: str, action: str, payload: dict, handler, **kwargs
     ) -> dict:
         """Dernière étape du pipeline : exécution réelle."""
-        from ..api.auth import _current_principal
-        from ..tenancy.services import _current_tenant_id
-
         if handler is None:
             handler = self._loader.get(plugin_name)
 
-        tenancy = (
-            self._ctx.config.tenancy if hasattr(self._ctx.config, "tenancy") else None
-        )
-        tenant_id: str = kwargs.get(
+        tenancy = getattr(self._ctx.config, "tenancy", None)
+        # `get(clé, défaut)` et non « None → défaut » : un tenant_id explicitement
+        # None (route publique sans jeton) doit rester None, jamais retomber sur
+        # le tenant par défaut.
+        tenant_id = kwargs.get(
             "tenant_id", getattr(tenancy, "default_tenant", "default")
         )
         principal = kwargs.get("principal")
