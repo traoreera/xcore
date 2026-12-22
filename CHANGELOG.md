@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `IPCChannel` distingue désormais `max_input_size` (requêtes) de `max_output_size` (réponses) : confondre les deux sens est l'erreur d'origine, restreindre la réponse ne doit pas restreindre la requête.
 
 ### Added
-- **Suite de benchmarks `sandbox`** (`scripts/benchmarks.py --suite sandbox`) — mesure le chemin IPC sandbox (subprocess + JSON par ligne), que la baseline existante ne couvrait pas : elle ne mesurait que l'appel *trusted* in-process. Chaque mesure sandbox est doublée de son équivalent trusted dans le même boot, et le coût du codec JSON est isolé du coût de la frontière de process. Référence : `roadmap/sandbox-ipc-baseline-2026-12-22.json` (5 exécutions indépendantes). C'est cette suite qui a mis au jour le plafond de 64 Kio ci-dessus.
+- **Suite de benchmarks `sandbox`** (`scripts/benchmarks.py --suite sandbox`) — mesure le chemin IPC sandbox (subprocess + JSON par ligne), que la baseline existante ne couvrait pas : elle ne mesurait que l'appel *trusted* in-process. Chaque mesure sandbox est doublée de son équivalent trusted dans le même boot, et le coût du codec JSON est isolé du coût de la frontière de process. Référence : `roadmap/sandbox-ipc-baseline-2026-12-22.json` (5 exécutions indépendantes, après correctif, machine au repos, charge relevée avant et après chaque exécution) : un saut sandbox coûte 5,5× un appel trusted à payload vide et 63× à 256 Kio ; le codec JSON pèse ~3 % du saut à 1 Kio et ~37 % à 256 Kio. C'est cette suite qui a mis au jour le plafond de 64 Kio ci-dessus.
 
 ## [2.11.2] - 2026-12-10
 

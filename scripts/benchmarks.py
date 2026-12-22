@@ -917,9 +917,9 @@ class SandboxIPCBench:
     # (`worker.py`, `_SANDBOX_MAX_IPC_BYTES`), avec régression dans
     # `tests/unit/kernel/test_sandbox_ipc_limits.py`.
     #
-    # ATTENTION : `roadmap/sandbox-ipc-baseline-2026-12-22.json` a été mesuré
-    # AVANT ce correctif et s'arrête donc à 56 Kio. Les tailles ≥ 128 Kio n'ont
-    # pas encore de référence publiée.
+    # Référence : `roadmap/sandbox-ipc-baseline-2026-12-22.json`, mesurée APRÈS
+    # ce correctif (donc jusqu'à 256 Kio) sur machine au repos, la charge étant
+    # relevée avant et après chaque exécution.
     SIZES = (1024, 16 * 1024, 32 * 1024, 56 * 1024, 128 * 1024, 256 * 1024)
 
     # Le codec n'a ni process ni pipe : il est mesuré sur toutes les tailles
