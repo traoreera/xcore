@@ -208,12 +208,16 @@ def _make_plugin_dir(
     mode: str = "trusted",
     extra_code: str = "",
     allowed_callers: list[str] | None = None,
+    max_concurrency: int | None = None,
 ) -> Path:
     """Crée un plugin minimal valide dans base/name."""
     plugin_dir = base / name
     src_dir = plugin_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
 
+    concurrency_yaml = (
+        f"max_concurrency: {max_concurrency}" if max_concurrency else "# série"
+    )
     callers_yaml = ""
     if allowed_callers:
         callers_yaml = f"allowed_callers: {json.dumps(allowed_callers)}"
@@ -233,6 +237,7 @@ def _make_plugin_dir(
 
         resources:
           timeout_seconds: 30
+          {concurrency_yaml}
           rate_limit:
             calls: 100000
             period_seconds: 60
@@ -245,6 +250,7 @@ def _make_plugin_dir(
     (src_dir / "main.py").write_text(
         textwrap.dedent(
             f"""
+        import asyncio
         from xcore.kernel.api.contract import TrustedBase, BasePlugin
 
         class Plugin({base_class}):
@@ -260,6 +266,9 @@ def _make_plugin_dir(
                     n = payload.get("n", 100)
                     result = sum(i * i for i in range(n))
                     return {{"status": "ok", "result": result}}
+                if action == "io":
+                    await asyncio.sleep(payload.get("s", 0.002))
+                    return {{"status": "ok"}}
                 if action == "proxy_ping":
                     target = payload.get("target", "receiver")
                     return await self.call_plugin(target, "ping", {{}})
@@ -1031,62 +1040,81 @@ class SandboxIPCBench:
         self, concurrency_levels: tuple[int, ...] = (1, 10, 50)
     ) -> list[BenchResult]:
         """
-        Latence par appel sous concurrence sur un plugin sandboxed.
+        Latence par appel et débit sous concurrence, sur deux plugins sandboxed
+        identiques : l'un série (défaut), l'autre avec
+        `resources.max_concurrency: 50`.
 
-        `IPCChannel.call` sérialise tout le trafic derrière un `asyncio.Lock`
-        (un seul subprocess, un seul pipe, pas de multiplexage) : la latence par
-        appel doit croître ~linéairement avec la concurrence. C'est une
-        propriété du transport actuel, pas une mesure de charge machine — elle
-        est pertinente pour ADR-006 (un transport multiplexé la changerait).
+        Deux handlers : `echo` (trivial, le coût est le transport) et `io` (2 ms
+        d'attente, comme un accès base ou réseau). En série la latence croît
+        linéairement avec la concurrence — chaque appel attend tous ceux qui le
+        précèdent ; multiplexé, les attentes se recouvrent.
+
+        Les appels passent par `echo`/`io` et non `ping` : le worker répond lui-
+        même aux `ping`, sans jamais appeler le plugin ni prendre de place dans
+        le quota de concurrence.
         """
         results: list[BenchResult] = []
         tmp = Path(tempfile.mkdtemp(prefix="xcore_bench_sbx_conc_"))
         try:
-            _make_plugin_dir(tmp / "plugins", "sbx_conc", mode="sandboxed")
+            _make_plugin_dir(tmp / "plugins", "sbx_serial", mode="sandboxed")
+            _make_plugin_dir(
+                tmp / "plugins", "sbx_mux", mode="sandboxed", max_concurrency=50
+            )
             cfg = _make_xcore_config(tmp / "plugins")
             app = _make_xcore_instance(cfg)
             await app.boot()
 
             try:
-                for _ in range(10):
-                    await app.plugins.call("sbx_conc", "ping", {})
+                for plugin in ("sbx_serial", "sbx_mux"):
+                    for _ in range(20):
+                        await app.plugins.call(plugin, "echo", {})
 
-                for concurrency in concurrency_levels:
-                    samples: list[float] = []
-                    errors = 0
+                for action, payload, rounds in (
+                    ("echo", {}, 20),
+                    ("io", {"s": 0.002}, 6),
+                ):
+                    for plugin, label in (("sbx_serial", "serial"), ("sbx_mux", "mux")):
+                        for concurrency in concurrency_levels:
+                            samples: list[float] = []
+                            walls: list[float] = []
+                            errors = 0
 
-                    async def _timed() -> None:
-                        nonlocal errors
-                        started = time.perf_counter()
-                        try:
-                            r = await app.plugins.call("sbx_conc", "ping", {})
-                        except Exception:
-                            errors += 1
-                            return
-                        samples.append((time.perf_counter() - started) * 1000)
-                        if not isinstance(r, dict) or r.get("status") != "ok":
-                            errors += 1
+                            async def _timed() -> None:
+                                nonlocal errors
+                                started = time.perf_counter()
+                                try:
+                                    r = await app.plugins.call(plugin, action, payload)
+                                except Exception:
+                                    errors += 1
+                                    return
+                                samples.append((time.perf_counter() - started) * 1000)
+                                if not isinstance(r, dict) or r.get("status") != "ok":
+                                    errors += 1
 
-                    t0 = time.perf_counter()
-                    await asyncio.gather(*[_timed() for _ in range(concurrency)])
-                    total_ms = (time.perf_counter() - t0) * 1000
+                            for _ in range(rounds):
+                                t0 = time.perf_counter()
+                                await asyncio.gather(
+                                    *[_timed() for _ in range(concurrency)]
+                                )
+                                walls.append((time.perf_counter() - t0) * 1000)
 
-                    result = _measure(
-                        samples,
-                        concurrency,
-                        errors,
-                        f"sandbox_ipc_concurrent_{concurrency}",
-                        self.CATEGORY,
-                        notes=f"asyncio.gather({concurrency}) sur 1 subprocess, "
-                        "latence par appel (lock IPC inclus)",
-                    )
-                    # Durée et débit du lot (mur), pas la somme de latences
-                    # qui se chevauchent — même convention que PluginCallBench.
-                    result.total_ms = total_ms
-                    result.throughput_ops_sec = (
-                        concurrency / (total_ms / 1000) if total_ms > 0 else 0.0
-                    )
-                    results.append(result)
+                            result = _measure(
+                                samples,
+                                concurrency * rounds,
+                                errors,
+                                f"sandbox_{action}_{label}_concurrent_{concurrency}",
+                                self.CATEGORY,
+                                notes=f"{rounds} lots de asyncio.gather({concurrency}) "
+                                "sur 1 subprocess, latence par appel",
+                            )
+                            # Durée et débit d'un lot (mur, médiane des lots), pas la
+                            # somme de latences qui se chevauchent.
+                            wall = statistics.median(walls)
+                            result.total_ms = wall
+                            result.throughput_ops_sec = (
+                                concurrency / (wall / 1000) if wall > 0 else 0.0
+                            )
+                            results.append(result)
             finally:
                 await app.shutdown()
         finally:

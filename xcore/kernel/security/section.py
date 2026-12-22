@@ -196,7 +196,11 @@ class _SimpleManifest:
 
         rl = SimpleNamespace(calls=100, period_seconds=60)
         self.resources = SimpleNamespace(
-            timeout_seconds=10, max_memory_mb=128, max_disk_mb=50, rate_limit=rl
+            timeout_seconds=10,
+            max_memory_mb=128,
+            max_disk_mb=50,
+            max_concurrency=1,
+            rate_limit=rl,
         )
         hc = SimpleNamespace(enabled=True, interval_seconds=30, timeout_seconds=3)
         retry = SimpleNamespace(max_attempts=1, backoff_seconds=0.0)
