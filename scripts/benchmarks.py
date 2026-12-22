@@ -11,11 +11,14 @@ Tests :
   7. Maximum plugin capacity simulation
   8. Memory footprint per plugin
   9. Overall system stress test
-  10. Inter-Plugin Communication (IPC) throughput
+  10. Inter-Plugin Communication (IPC) throughput — chemin trusted in-process
+  11. Sandbox IPC — subprocess + JSON newline-delimited, balayage de payload,
+      concurrence et coût isolé du codec (chemin visé par la Phase 2 de V3)
 
 Usage :
     python scripts/benchmarks.py                    # full suite
     python scripts/benchmarks.py --suite plugins    # only plugin benchmarks
+    python scripts/benchmarks.py --suite sandbox    # only sandbox IPC
     python scripts/benchmarks.py --capacity 200     # test up to 200 plugins
     python scripts/benchmarks.py --output report.json
 """
@@ -876,7 +879,275 @@ class IPCBench:
 
 
 # ╔══════════════════════════════════════════════════════════════════════════╗
-# ║  Section 9 — Capacity Simulation                                         ║
+# ║  Section 9 — Sandbox IPC (subprocess + JSON newline-delimited)            ║
+# ╚══════════════════════════════════════════════════════════════════════════╝
+
+
+class SandboxIPCBench:
+    """
+    Benchmarks du chemin IPC *sandbox* : subprocess relié par pipes, protocole
+    JSON newline-delimited (`kernel/sandbox/ipc.py`).
+
+    Pourquoi cette suite existe : la baseline publiée dans
+    `roadmap/performance-baseline-2026-12-09.json` mesure `IPCBench` —
+    c'est-à-dire un appel *trusted* in-process. Or la limite structurelle que
+    V3 cite (« IPC sandbox par pipes + JSON par ligne ») et le périmètre de la
+    Phase 2 (« local high-frequency IPC paths ») portent sur CE chemin-ci, qui
+    n'était pas mesuré. Sans ces chiffres, la Phase 2 n'a pas d'avant/après.
+
+    Chaque mesure sandbox est doublée de son équivalent *trusted* exécuté dans
+    le MÊME processus et le MÊME boot, pour que la comparaison porte sur deux
+    parcours fonctionnellement identiques (condition de comparabilité
+    d'ADR-023).
+
+    Plafond du canal : 512 Kio par message (`ipc.DEFAULT_MAX_OUTPUT_SIZE`),
+    désormais tenu dans les DEUX sens — voir `SIZES`.
+    """
+
+    CATEGORY = "sandbox_ipc"
+
+    # Tailles de payload transportables par le canal, sous la limite de 512 Kio
+    # par message (`ipc.DEFAULT_MAX_OUTPUT_SIZE`). L'écho renvoie le payload :
+    # requête et réponse pèsent donc chacune à peu près autant.
+    #
+    # Cette suite a servi à découvrir que la limite de 512 Kio n'était tenue que
+    # dans le sens RÉPONSE : le worker lisait stdin avec un StreamReader laissé
+    # au défaut asyncio de 64 Kio, donc toute requête ≥ 64 Kio était écartée
+    # sans réponse et l'appelant attendait tout son timeout. Corrigé depuis
+    # (`worker.py`, `_SANDBOX_MAX_IPC_BYTES`), avec régression dans
+    # `tests/unit/kernel/test_sandbox_ipc_limits.py`.
+    #
+    # ATTENTION : `roadmap/sandbox-ipc-baseline-2026-12-22.json` a été mesuré
+    # AVANT ce correctif et s'arrête donc à 56 Kio. Les tailles ≥ 128 Kio n'ont
+    # pas encore de référence publiée.
+    SIZES = (1024, 16 * 1024, 32 * 1024, 56 * 1024, 128 * 1024, 256 * 1024)
+
+    # Le codec n'a ni process ni pipe : il est mesuré sur toutes les tailles
+    # transportables (paire appariée avec le saut complet, pour calculer la part
+    # du codec dans le coût) PLUS les tailles que l'enveloppe est CENSÉE
+    # supporter — c'est le dimensionnement utile pour ADR-006.
+    CODEC_SIZES = tuple(sorted(set(SIZES) | {64 * 1024, 512 * 1024}))
+
+    @staticmethod
+    def _blob(size_bytes: int) -> dict:
+        """Payload de taille sérialisée prévisible (une seule chaîne)."""
+        return {"blob": "x" * size_bytes}
+
+    @staticmethod
+    async def _timed_calls(app, plugin: str, action: str, payload: dict, n: int):
+        """Chronomètre n appels séquentiels. Retourne (samples_ms, errors)."""
+        samples: list[float] = []
+        errors = 0
+        for _ in range(n):
+            try:
+                t0 = time.perf_counter()
+                r = await app.plugins.call(plugin, action, payload)
+                samples.append((time.perf_counter() - t0) * 1000)
+                if not isinstance(r, dict) or r.get("status") != "ok":
+                    errors += 1
+            except Exception:
+                errors += 1
+        return samples, errors
+
+    async def bench_hop_and_payload(self, n_calls: int = 400) -> list[BenchResult]:
+        """
+        Coût d'un saut IPC sandbox vs trusted, à charge utile minimale puis sur
+        un balayage de tailles de payload.
+
+        Le balayage est le chiffre décisif : il sépare ce qui est un coût fixe
+        de process/pipe/ordonnancement (que Rust ne supprime pas) de ce qui
+        croît avec la taille du message (que le codec binaire d'ADR-006 vise).
+        """
+        tmp = Path(tempfile.mkdtemp(prefix="xcore_bench_sbx_"))
+        results: list[BenchResult] = []
+        # Les gros payloads traversent réellement le pipe : moins d'itérations,
+        # explicitement consigné dans les notes plutôt que silencieusement réduit.
+        sweep_calls = max(40, min(200, n_calls // 4))
+        try:
+            _make_plugin_dir(tmp / "plugins", "sbx_target", mode="sandboxed")
+            _make_plugin_dir(tmp / "plugins", "trusted_target", mode="trusted")
+
+            cfg = _make_xcore_config(tmp / "plugins")
+            app = _make_xcore_instance(cfg)
+            await app.boot()
+
+            try:
+                # Chauffe : le premier appel sandbox paie l'import du plugin
+                # dans le worker, pas le transport.
+                for _ in range(10):
+                    await app.plugins.call("sbx_target", "ping", {})
+                    await app.plugins.call("trusted_target", "ping", {})
+
+                # ── 1. Saut nu, payload minimal ──────────────────────────────
+                for plugin, label in (
+                    ("sbx_target", "sandbox_ipc_ping"),
+                    ("trusted_target", "trusted_ipc_ping"),
+                ):
+                    samples, errors = await self._timed_calls(
+                        app, plugin, "ping", {}, n_calls
+                    )
+                    results.append(
+                        _measure(
+                            samples,
+                            n_calls,
+                            errors,
+                            label,
+                            self.CATEGORY,
+                            notes=f"payload vide, {n_calls} appels séquentiels",
+                        )
+                    )
+
+                # ── 2. Balayage de taille de payload ─────────────────────────
+                for size in self.SIZES:
+                    payload = self._blob(size)
+                    wire_bytes = len(json.dumps(payload))
+                    kib = size // 1024
+                    for plugin, prefix in (
+                        ("sbx_target", "sandbox_ipc_echo"),
+                        ("trusted_target", "trusted_ipc_echo"),
+                    ):
+                        samples, errors = await self._timed_calls(
+                            app, plugin, "echo", payload, sweep_calls
+                        )
+                        results.append(
+                            _measure(
+                                samples,
+                                sweep_calls,
+                                errors,
+                                f"{prefix}_{kib}kib",
+                                self.CATEGORY,
+                                notes=f"{wire_bytes} octets JSON aller + retour, "
+                                f"{sweep_calls} appels",
+                            )
+                        )
+            finally:
+                await app.shutdown()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            gc.collect()
+        return results
+
+    async def bench_concurrency(
+        self, concurrency_levels: tuple[int, ...] = (1, 10, 50)
+    ) -> list[BenchResult]:
+        """
+        Latence par appel sous concurrence sur un plugin sandboxed.
+
+        `IPCChannel.call` sérialise tout le trafic derrière un `asyncio.Lock`
+        (un seul subprocess, un seul pipe, pas de multiplexage) : la latence par
+        appel doit croître ~linéairement avec la concurrence. C'est une
+        propriété du transport actuel, pas une mesure de charge machine — elle
+        est pertinente pour ADR-006 (un transport multiplexé la changerait).
+        """
+        results: list[BenchResult] = []
+        tmp = Path(tempfile.mkdtemp(prefix="xcore_bench_sbx_conc_"))
+        try:
+            _make_plugin_dir(tmp / "plugins", "sbx_conc", mode="sandboxed")
+            cfg = _make_xcore_config(tmp / "plugins")
+            app = _make_xcore_instance(cfg)
+            await app.boot()
+
+            try:
+                for _ in range(10):
+                    await app.plugins.call("sbx_conc", "ping", {})
+
+                for concurrency in concurrency_levels:
+                    samples: list[float] = []
+                    errors = 0
+
+                    async def _timed() -> None:
+                        nonlocal errors
+                        started = time.perf_counter()
+                        try:
+                            r = await app.plugins.call("sbx_conc", "ping", {})
+                        except Exception:
+                            errors += 1
+                            return
+                        samples.append((time.perf_counter() - started) * 1000)
+                        if not isinstance(r, dict) or r.get("status") != "ok":
+                            errors += 1
+
+                    t0 = time.perf_counter()
+                    await asyncio.gather(*[_timed() for _ in range(concurrency)])
+                    total_ms = (time.perf_counter() - t0) * 1000
+
+                    result = _measure(
+                        samples,
+                        concurrency,
+                        errors,
+                        f"sandbox_ipc_concurrent_{concurrency}",
+                        self.CATEGORY,
+                        notes=f"asyncio.gather({concurrency}) sur 1 subprocess, "
+                        "latence par appel (lock IPC inclus)",
+                    )
+                    # Durée et débit du lot (mur), pas la somme de latences
+                    # qui se chevauchent — même convention que PluginCallBench.
+                    result.total_ms = total_ms
+                    result.throughput_ops_sec = (
+                        concurrency / (total_ms / 1000) if total_ms > 0 else 0.0
+                    )
+                    results.append(result)
+            finally:
+                await app.shutdown()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            gc.collect()
+        return results
+
+    def bench_envelope_codec(self, n: int = 2000) -> list[BenchResult]:
+        """
+        Coût du seul codec JSON de l'enveloppe IPC, sans process ni pipe.
+
+        Reproduit exactement ce que fait `IPCChannel._send_recv` : `json.dumps`
+        de l'enveloppe requête (action, payload, trace_context, ipc_id,
+        ipc_token) puis `json.loads` de la réponse. Isole la part du saut
+        sandbox qu'un codec binaire (ADR-006) peut réellement attaquer, par
+        rapport à la part fixe process/pipe/ordonnancement.
+        """
+        results: list[BenchResult] = []
+        for size in SandboxIPCBench.CODEC_SIZES:
+            payload = self._blob(size)
+            envelope = {
+                "action": "echo",
+                "payload": payload,
+                "trace_context": {
+                    "traceparent": "00-" + "0" * 32 + "-" + "0" * 16 + "-01"
+                },
+                "ipc_id": "0" * 32,
+                "ipc_token": "0" * 32,
+            }
+            response_line = json.dumps(
+                {
+                    "status": "ok",
+                    "data": payload,
+                    "ipc_id": "0" * 32,
+                    "ipc_token": "0" * 32,
+                }
+            )
+
+            samples: list[float] = []
+            for _ in range(n):
+                t0 = time.perf_counter()
+                json.dumps(envelope)
+                json.loads(response_line)
+                samples.append((time.perf_counter() - t0) * 1000)
+
+            results.append(
+                _measure(
+                    samples,
+                    n,
+                    0,
+                    f"ipc_envelope_json_roundtrip_{size // 1024}kib",
+                    self.CATEGORY,
+                    notes=f"dumps(requête)+loads(réponse), {len(response_line)} "
+                    "octets, aucun process",
+                )
+            )
+        return results
+
+
+# ╔══════════════════════════════════════════════════════════════════════════╗
+# ║  Section 10 — Capacity Simulation                                        ║
 # ╚══════════════════════════════════════════════════════════════════════════╝
 
 
@@ -1005,6 +1276,7 @@ async def run_suite(args) -> BenchReport:
         "cache",
         "tenancy",
         "ipc",
+        "sandbox",
     ]
 
     t_global = time.perf_counter()
@@ -1065,8 +1337,18 @@ async def run_suite(args) -> BenchReport:
         for r in await bench.bench_real_ipc(n_calls=args.calls):
             report.add(r)
 
+    if "sandbox" in suites:
+        print("\n[9] Sandbox IPC...")
+        sbx_bench = SandboxIPCBench()
+        for r in await sbx_bench.bench_hop_and_payload(n_calls=args.calls):
+            report.add(r)
+        for r in await sbx_bench.bench_concurrency():
+            report.add(r)
+        for r in sbx_bench.bench_envelope_codec():
+            report.add(r)
+
     if "capacity" in suites or args.capacity:
-        print("\n[9] Capacity...")
+        print("\n[10] Capacity...")
         cap_bench = CapacityBench()
         report.capacity = await cap_bench.run(max_plugins=args.capacity or 100)
 
@@ -1119,7 +1401,7 @@ def save_report(report: BenchReport, path: str) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="xcore Benchmarks")
-    parser.add_argument("--suite", nargs="+", choices=["lifecycle", "calls", "middleware", "events", "permissions", "cache", "tenancy", "ipc", "capacity"])
+    parser.add_argument("--suite", nargs="+", choices=["lifecycle", "calls", "middleware", "events", "permissions", "cache", "tenancy", "ipc", "sandbox", "capacity"])
     parser.add_argument("--capacity", type=int, default=0)
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--calls", type=int, default=300)
