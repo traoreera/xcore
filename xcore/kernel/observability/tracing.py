@@ -10,6 +10,7 @@ et propagation W3C TraceContext utilisable à travers process/HTTP.
 
 from __future__ import annotations
 
+import random
 import time
 import uuid
 from collections import deque
@@ -96,6 +97,19 @@ class Span:
         if self.end_time is None:
             return None
         return (self.end_time - self.start_time) * 1000
+
+
+def _local_id(bits: int) -> str:
+    """
+    Identifiant de span LOCAL (tracing OpenTelemetry désactivé), en hexadécimal.
+
+    `uuid.uuid4()` lit `os.urandom` : deux appels système par appel de plugin,
+    pour des identifiants qui ne servent qu'à l'introspection locale
+    (`Tracer.export()`) et ne sont ni des secrets ni exportés. Le générateur du
+    module `random` suffit et ne quitte pas l'espace utilisateur. Avec un vrai
+    tracer OTel, les identifiants viennent du SDK, pas d'ici.
+    """
+    return format(random.getrandbits(bits), f"0{bits // 4}x")
 
 
 def _build_otel_tracer(service_name: str, config: "TracingConfig"):
@@ -205,8 +219,8 @@ class Tracer:
         s = Span(
             name=name,
             attributes=dict(attrs),
-            trace_id=format(ctx.trace_id, "032x") if ctx else uuid.uuid4().hex,
-            span_id=format(ctx.span_id, "016x") if ctx else uuid.uuid4().hex[:16],
+            trace_id=format(ctx.trace_id, "032x") if ctx else _local_id(128),
+            span_id=format(ctx.span_id, "016x") if ctx else _local_id(64),
         )
         s._otel_span = otel_span
 
