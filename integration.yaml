@@ -6,7 +6,7 @@ app:
   #dotenv: "./extensions/.env"
   plugin_prefix: "/app"
   server_key: "${SERVER_KEY}"
-  server_key_iterations: 100000
+  server_key_iterations: 100000   # sans effet : la clé d'API n'est plus dérivée par PBKDF2 à chaque requête
   # Clé dédiée aux routes IPC d'admin (enable/disable/reload/load/unload).
   # Décommenter pour séparer le god-mode du secret_key standard.
   # admin_key: "${IPC_ADMIN_KEY}"
