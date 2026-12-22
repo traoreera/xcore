@@ -7,19 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Security
-- **`hash_tree` — empreinte d'intégrité stricte** (`xcore.kernel.security`). `hash_dir` ne hache que le NOM des fichiers, pas leur chemin, et ignore `.pyc`, fichiers cachés, `*.md`, `*.log`, `*.tmp` : déplacer un fichier, ou déposer un bytecode importable (`.pyc` sans source, `__pycache__` « unchecked-hash » PEP 552), ne la changeait pas. Le marketplace s'en servait pour vérifier qu'un code installé est celui qu'il a validé.
-  - `hash_tree(dir)` couvre chemin relatif + contenu de chaque fichier (seul `.git/` est exclu), liens symboliques hachés par leur cible sans être suivis, champs préfixés par leur longueur. Format `tree1-sha256:<hex>` : l'empreinte nomme son algorithme.
-  - `verify_tree(dir, expected)` compare en temps constant et accepte encore une empreinte héritée `hash_dir` (sans préfixe) pour les artefacts déjà émis.
-  - `hash_dir` est inchangé (signatures existantes) et documenté comme non suffisant pour l'intégrité.
+### Fixed
+- **IPC sandbox — la limite de 512 Kio n'était tenue que dans le sens réponse.** Toute requête de 64 Kio ou plus n'obtenait **aucune réponse** : `process_manager._spawn` relevait bien le lecteur stdout du kernel à 512 Kio + 4096, mais `worker.py` lisait stdin avec un `asyncio.StreamReader()` laissé au défaut asyncio de 64 Kio. `readline()` levait, le worker journalisait `ipc line too long, skipped` et passait au message suivant **sans répondre** ; l'appelant attendait alors tout son `timeout_seconds` (30 s par défaut) avant un `IPCTimeoutError`, qui déclenchait en prime le recyclage d'un worker pourtant sain. Une taille parfaitement légale au regard de la limite annoncée échouait donc en pendaison de 30 secondes.
+  - Mesuré avant correctif : 56 Kio et 60 Kio répondaient, 64 Kio plus du tout. Au-delà d'environ 128 Kio, le fragment de fin de ligne était relu comme une nouvelle ligne IPC — sans pouvoir porter un couple `ipc_id`/`ipc_token` valide (l'authentification de 2.11.0 tenait, ce n'était **pas** un contournement d'authentification), mais en désynchronisant le canal.
+  - Le lecteur stdin du worker reçoit désormais la même limite que le lecteur stdout du kernel, transmise par `_SANDBOX_MAX_IPC_BYTES` depuis la nouvelle constante `ipc.STREAM_READER_LIMIT` plutôt que dupliquée : `worker.py` est un module feuille et ne peut pas importer `ipc.py`, et c'est précisément la divergence silencieuse entre les deux côtés qui constituait le bug.
+  - Une requête qui dépasse réellement la limite est maintenant refusée **avant** toute écriture sur stdin (`IPCMessageTooLarge`), convertie en `{"status": "error", "code": "ipc_message_too_large"}` sur le modèle du quota disque. Le worker n'ayant rien reçu, il n'est plus recyclé et le canal reste utilisable pour l'appel suivant — échec immédiat et explicite au lieu d'un timeout de 30 secondes.
+  - `IPCChannel` distingue désormais `max_input_size` (requêtes) de `max_output_size` (réponses) : confondre les deux sens est l'erreur d'origine, restreindre la réponse ne doit pas restreindre la requête.
 
-### Changed
-- **`MarketplaceClient` aligné sur le vrai marketplace** (xcore-team/marketplace). Il visait un contrat qui n'existe pas (`/plugins/trending`, `/plugins/search`, `/plugins/<name>/versions`, `/plugins/<name>/rate`) et envoyait la clé en `Authorization: Bearer`, que le marketplace lit comme un JWT utilisateur.
-  - Chemins `/app/marketplace/plugins` et `/app/xservices/services` (`kind="plugin" | "service"`), clé en `X-API-Key`.
-  - Nouveaux `check_update(slug, current)` et `check_updates({slug: version})` (endpoints `/updates`, jamais mis en cache) : dernière version installable, empreinte attendue, version installée retirée (`must_update`).
-  - `get_plugin` ne renvoie `None` que sur 404 ; les autres erreurs remontent (`MarketplaceError.status`).
-  - `rate_plugin` lève `MarketplaceError` : la notation exige une session utilisateur, pas une clé API.
-  - URL par défaut : `https://marketplace.xcorehub.dev`.
+### Added
+- **Suite de benchmarks `sandbox`** (`scripts/benchmarks.py --suite sandbox`) — mesure le chemin IPC sandbox (subprocess + JSON par ligne), que la baseline existante ne couvrait pas : elle ne mesurait que l'appel *trusted* in-process. Chaque mesure sandbox est doublée de son équivalent trusted dans le même boot, et le coût du codec JSON est isolé du coût de la frontière de process. Référence : `roadmap/sandbox-ipc-baseline-2026-12-22.json` (5 exécutions indépendantes, après correctif, machine au repos, charge relevée avant et après chaque exécution) : un saut sandbox coûte 5,5× un appel trusted à payload vide et 63× à 256 Kio ; le codec JSON pèse ~3 % du saut à 1 Kio et ~37 % à 256 Kio. C'est cette suite qui a mis au jour le plafond de 64 Kio ci-dessus.
 
 ## [2.11.2] - 2026-12-10
 

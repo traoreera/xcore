@@ -21,8 +21,9 @@ if TYPE_CHECKING:
     from ..runtime.loader import PluginLoader
 
 from .ipc import (
-    DEFAULT_MAX_OUTPUT_SIZE,
+    STREAM_READER_LIMIT,
     IPCChannel,
+    IPCMessageTooLarge,
     IPCProcessDead,
     IPCTimeoutError,
 )
@@ -176,6 +177,12 @@ class SandboxProcessManager:
             "_SANDBOX_MAX_MEM_MB": str(self.manifest.resources.max_memory_mb),
             "_SANDBOX_MAX_CPU_SEC": str(self.config.max_cpu_seconds),
             "_SANDBOX_MAX_CPU_LIFETIME_SEC": str(self.config.max_cpu_lifetime_seconds),
+            # Limite du StreamReader stdin du worker. Transmise plutôt que
+            # dupliquée : `worker.py` est un module feuille et ne peut pas
+            # importer `ipc.py` (garde `test_sandbox_worker_imports.py`), donc
+            # sans ça les deux côtés du canal divergent silencieusement — ce qui
+            # était précisément le bug du plafond de 64 Kio.
+            "_SANDBOX_MAX_IPC_BYTES": str(STREAM_READER_LIMIT),
             "LOG_LEVEL": self._log_level,
         }
         # manifest.env : jamais d'override des variables du guard (PATH, HOME,
@@ -204,7 +211,8 @@ class SandboxProcessManager:
             env=env,
             # Sans limit explicite, le StreamReader stdout reste à 64 Kio :
             # toute réponse > 64 Kio échouait avant le contrôle max_output_size.
-            limit=DEFAULT_MAX_OUTPUT_SIZE + 4096,
+            # Même valeur côté worker pour stdin (_SANDBOX_MAX_IPC_BYTES).
+            limit=STREAM_READER_LIMIT,
             # user='xcore',
             # group='sandbox'
         )
@@ -236,6 +244,16 @@ class SandboxProcessManager:
         try:
             resp = await self._channel.call(action, payload)
             return resp.data
+        except IPCMessageTooLarge as e:
+            # Refusé avant toute écriture sur stdin : le worker n'a rien vu, il
+            # est sain et le canal reste utilisable. Même forme d'erreur
+            # applicative que le quota disque — surtout PAS de _handle_crash().
+            logger.warning(
+                "ipc request refused: too large",
+                plugin=self.manifest.name,
+                action=action,
+            )
+            return {"status": "error", "msg": str(e), "code": "ipc_message_too_large"}
         except (IPCProcessDead, IPCTimeoutError):
             # IPCTimeoutError : le subprocess n'est pas forcément mort, juste
             # bloqué/sans réponse — sans ce catch, il fallait attendre le

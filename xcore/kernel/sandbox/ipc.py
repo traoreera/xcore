@@ -29,10 +29,35 @@ class IPCProcessDead(IPCError):
     pass
 
 
-# Doit rester cohérent avec la limite passée à create_subprocess_exec
-# (process_manager._spawn) : en dessous, readline() rejette les réponses
-# avant que max_output_size ne puisse les mesurer.
+class IPCMessageTooLarge(IPCError):
+    """
+    Requête refusée AVANT écriture sur stdin parce qu'elle dépasse la limite du
+    canal.
+
+    Volontairement pas un `IPCProcessDead`/`IPCTimeoutError` : rien n'a été
+    envoyé, le worker est sain et le canal reste utilisable pour l'appel
+    suivant. `SandboxProcessManager.call` ne doit donc pas recycler le worker
+    sur cette erreur.
+    """
+
+
+# Taille maximale d'un MESSAGE IPC, dans les deux sens.
+#
+# Historiquement nommée « output » parce qu'elle ne bornait que les réponses :
+# elle borne aussi les requêtes depuis le correctif du plafond silencieux de
+# 64 Kio (le worker lisait stdin avec un StreamReader laissé au défaut asyncio,
+# donc toute requête ≥ 64 Kio était écartée sans réponse — voir
+# `STREAM_READER_LIMIT`).
 DEFAULT_MAX_OUTPUT_SIZE = 512 * 1024
+
+# Limite des StreamReader des DEUX côtés du canal (stdout côté kernel dans
+# `process_manager._spawn`, stdin côté worker via `_SANDBOX_MAX_IPC_BYTES`).
+#
+# Doit rester strictement supérieure à DEFAULT_MAX_OUTPUT_SIZE : `readline()`
+# lève `ValueError` dès que son tampon dépasse `limit` sans avoir trouvé le
+# séparateur, donc sans marge un message de taille pourtant légale serait
+# rejeté par le lecteur avant que la limite applicative ne puisse le mesurer.
+STREAM_READER_LIMIT = DEFAULT_MAX_OUTPUT_SIZE + 4096
 
 # Nombre maximal de lignes parasites tolérées avant d'abandonner l'appel :
 # un plugin peut écrire sur stdout (fd 1) via asyncio.base_events.os — ces
@@ -57,10 +82,18 @@ class IPCChannel:
         timeout: float = 10.0,
         max_output_size: int = DEFAULT_MAX_OUTPUT_SIZE,
         token: str | None = None,
+        max_input_size: int = DEFAULT_MAX_OUTPUT_SIZE,
     ) -> None:
         self._process = process
         self._timeout = timeout
         self._max_output_size = max_output_size
+        # Borne des REQUÊTES, distincte de `max_output_size` qui borne les
+        # réponses. Les deux sens ont des contraintes différentes — le lecteur
+        # stdin du worker d'un côté, le lecteur stdout du kernel de l'autre — et
+        # les confondre est exactement ce qui a produit le plafond silencieux de
+        # 64 Kio : restreindre la réponse ne doit pas restreindre la requête, ni
+        # l'inverse.
+        self._max_input_size = max_input_size
         # Secret par worker : le plugin ne peut pas le connaître (il vit dans
         # les variables locales du worker, module __main__ non importable),
         # donc il ne peut pas forger une réponse IPC valide en écrivant sur fd 1.
@@ -89,8 +122,20 @@ class IPCChannel:
             )
             + "\n"
         )
+        # Refus AVANT écriture : une ligne plus longue que la limite serait
+        # écartée par le `readline()` du worker, qui passerait au message
+        # suivant sans jamais répondre — l'appelant attendait alors tout le
+        # timeout (30 s par défaut) pour un refus connaissable immédiatement,
+        # et le worker était recyclé pour rien.
+        encoded = line.encode()
+        if len(encoded) > self._max_input_size:
+            raise IPCMessageTooLarge(
+                f"Requête trop volumineuse ({len(encoded)} octets, "
+                f"limite {self._max_input_size})"
+            )
+
         try:
-            self._process.stdin.write(line.encode())
+            self._process.stdin.write(encoded)
             await self._process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError) as e:
             raise IPCProcessDead(f"Écriture stdin impossible : {e}") from e

@@ -1,0 +1,331 @@
+{
+  "artifact": "sandbox-ipc-baseline",
+  "date": "2026-12-22",
+  "xcore_version": "2.11.0",
+  "command": "python scripts/benchmarks.py --suite sandbox --calls 400 --output <run>.json   # x5 processus independants",
+  "what_is_measured": "Chemin IPC sandbox : kernel -> supervisor -> SandboxProcessManager -> IPCChannel -> subprocess worker -> reponse. Protocole JSON newline-delimited sur pipes. Chaque mesure sandbox est doublee de son equivalent trusted in-process execute dans le MEME boot, pour comparer deux parcours fonctionnellement identiques.",
+  "why": "La baseline du 2026-12-09 mesure le chemin trusted in-process, pas le chemin sandbox que la Phase 2 de V3 vise ('local high-frequency IPC paths') ni la limite structurelle citee par V3_DESIGN 1.1 ('IPC sandbox par pipes + JSON par ligne'). Cette baseline comble ce trou.",
+  "protocol": {
+    "independent_runs": 5,
+    "aggregation": "mediane des p50 et des p95 par run (protocole V3_DECISIONS 'Protocole de comparaison')",
+    "warmup": "10 appels par plugin avant mesure",
+    "payload": "une chaine unique, taille serialisee JSON previsible",
+    "load_control": "load average 1 min releve avant et apres chaque execution ; une execution est exclue si l'un des deux releves depasse 3.0 (8 CPU). Aucune exclusion sur cette campagne.",
+    "load_per_run": [
+      "run 1 | load avant=1.29 apres=1.25 | OK",
+      "run 2 | load avant=1.25 apres=1.31 | OK",
+      "run 3 | load avant=1.31 apres=1.27 | OK",
+      "run 4 | load avant=1.27 apres=1.21 | OK",
+      "run 5 | load avant=1.21 apres=1.25 | OK"
+    ]
+  },
+  "environment": {
+    "python": "3.14.0 (construction standard, GIL actif)",
+    "platform": "Linux 6.18.65-1-lts",
+    "cpu_count": 8,
+    "total_ram_gb": 15.3,
+    "machine": "poste de developpement au repos pendant la campagne (load 1 min entre 1.2 et 1.3)"
+  },
+  "supersedes": {
+    "summary": "Remplace une premiere campagne du meme jour, mesuree sur machine chargee (load > 10) et AVANT le correctif du plafond de 64 KiB.",
+    "what_changed": "Les latences absolues de la premiere campagne etaient gonflees de 2x a 8x par la charge (p50 a 50 appels concurrents : 15.85 ms publies, 2.06 ms ici). La part du codec etait surestimee (5 % puis 30 % publies a 1 KiB et 56 KiB ; 2.8 % et 20.1 % ici). Les ratios sandbox/trusted etaient du bon ordre de grandeur (4.5x a 17x publies ; 5.5x a 19.8x ici). Les tailles 128 KiB et 256 KiB sont nouvelles : elles ne recevaient aucune reponse avant le correctif."
+  },
+  "headline": {
+    "surcout_sandbox_vs_trusted": {
+      "ping (payload vide)": {
+        "sur_p50": 5.5,
+        "sur_p95": 8.7
+      },
+      "echo 1 KiB": {
+        "sur_p50": 6.6,
+        "sur_p95": 13.9
+      },
+      "echo 16 KiB": {
+        "sur_p50": 11.0,
+        "sur_p95": 17.6
+      },
+      "echo 32 KiB": {
+        "sur_p50": 14.2,
+        "sur_p95": 23.2
+      },
+      "echo 56 KiB": {
+        "sur_p50": 19.8,
+        "sur_p95": 19.9
+      },
+      "echo 128 KiB": {
+        "sur_p50": 32.5,
+        "sur_p95": 82.8
+      },
+      "echo 256 KiB": {
+        "sur_p50": 63.4,
+        "sur_p95": 57.0
+      }
+    },
+    "part_du_codec_json_dans_le_saut_sur_p50_pct": {
+      "1kib": 2.8,
+      "16kib": 11.5,
+      "32kib": 14.9,
+      "56kib": 20.1,
+      "128kib": 28.7,
+      "256kib": 36.7
+    },
+    "latence_p50_sous_concurrence_ms": {
+      "1": 0.0972,
+      "10": 0.5913,
+      "50": 2.0614
+    },
+    "lecture": "Le codec JSON est minoritaire aux tailles courantes (~3 % du saut a 1 KiB) et ne devient significatif que sur les gros messages (~20 % a 56 KiB, ~37 % a 256 KiB). Le reste est le cout de la frontiere de process, des pipes, de l'ordonnancement asyncio et du chemin Python du supervisor. La latence croit ~lineairement avec la concurrence (lock IPC unique, un seul pipe, pas de multiplexage) : x21 pour x50 appels."
+  },
+  "benchmarks": {
+    "sandbox_ipc_ping": {
+      "iterations_per_run": 400,
+      "notes": "payload vide, 400 appels s\u00e9quentiels",
+      "median_of_run_p50_ms": 0.1669,
+      "median_of_run_p95_ms": 0.471,
+      "p95_min_ms": 0.3928,
+      "p95_max_ms": 16.5098,
+      "median_throughput_ops_sec": 4894,
+      "errors_total": 0
+    },
+    "trusted_ipc_ping": {
+      "iterations_per_run": 400,
+      "notes": "payload vide, 400 appels s\u00e9quentiels",
+      "median_of_run_p50_ms": 0.0305,
+      "median_of_run_p95_ms": 0.0543,
+      "p95_min_ms": 0.0425,
+      "p95_max_ms": 0.1769,
+      "median_throughput_ops_sec": 25058,
+      "errors_total": 0
+    },
+    "sandbox_ipc_echo_1kib": {
+      "iterations_per_run": 100,
+      "notes": "1036 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.1988,
+      "median_of_run_p95_ms": 0.831,
+      "p95_min_ms": 0.658,
+      "p95_max_ms": 0.9903,
+      "median_throughput_ops_sec": 3480,
+      "errors_total": 0
+    },
+    "trusted_ipc_echo_1kib": {
+      "iterations_per_run": 100,
+      "notes": "1036 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.0303,
+      "median_of_run_p95_ms": 0.0598,
+      "p95_min_ms": 0.0434,
+      "p95_max_ms": 0.2178,
+      "median_throughput_ops_sec": 25353,
+      "errors_total": 0
+    },
+    "sandbox_ipc_echo_16kib": {
+      "iterations_per_run": 100,
+      "notes": "16396 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.3391,
+      "median_of_run_p95_ms": 1.0127,
+      "p95_min_ms": 0.7458,
+      "p95_max_ms": 1.1145,
+      "median_throughput_ops_sec": 2098,
+      "errors_total": 0
+    },
+    "trusted_ipc_echo_16kib": {
+      "iterations_per_run": 100,
+      "notes": "16396 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.0309,
+      "median_of_run_p95_ms": 0.0577,
+      "p95_min_ms": 0.0341,
+      "p95_max_ms": 0.1992,
+      "median_throughput_ops_sec": 25472,
+      "errors_total": 0
+    },
+    "sandbox_ipc_echo_32kib": {
+      "iterations_per_run": 100,
+      "notes": "32780 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.5001,
+      "median_of_run_p95_ms": 1.162,
+      "p95_min_ms": 0.6411,
+      "p95_max_ms": 1.61,
+      "median_throughput_ops_sec": 1939,
+      "errors_total": 0
+    },
+    "trusted_ipc_echo_32kib": {
+      "iterations_per_run": 100,
+      "notes": "32780 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.0352,
+      "median_of_run_p95_ms": 0.05,
+      "p95_min_ms": 0.0429,
+      "p95_max_ms": 0.1151,
+      "median_throughput_ops_sec": 25927,
+      "errors_total": 0
+    },
+    "sandbox_ipc_echo_56kib": {
+      "iterations_per_run": 100,
+      "notes": "57356 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.6387,
+      "median_of_run_p95_ms": 0.9373,
+      "p95_min_ms": 0.593,
+      "p95_max_ms": 1.8423,
+      "median_throughput_ops_sec": 1418,
+      "errors_total": 0
+    },
+    "trusted_ipc_echo_56kib": {
+      "iterations_per_run": 100,
+      "notes": "57356 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.0323,
+      "median_of_run_p95_ms": 0.0472,
+      "p95_min_ms": 0.0351,
+      "p95_max_ms": 0.1127,
+      "median_throughput_ops_sec": 25555,
+      "errors_total": 0
+    },
+    "sandbox_ipc_echo_128kib": {
+      "iterations_per_run": 100,
+      "notes": "131084 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.9999,
+      "median_of_run_p95_ms": 3.0302,
+      "p95_min_ms": 1.0751,
+      "p95_max_ms": 4.8299,
+      "median_throughput_ops_sec": 651,
+      "errors_total": 0
+    },
+    "trusted_ipc_echo_128kib": {
+      "iterations_per_run": 100,
+      "notes": "131084 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.0308,
+      "median_of_run_p95_ms": 0.0366,
+      "p95_min_ms": 0.0291,
+      "p95_max_ms": 0.0877,
+      "median_throughput_ops_sec": 31370,
+      "errors_total": 0
+    },
+    "sandbox_ipc_echo_256kib": {
+      "iterations_per_run": 100,
+      "notes": "262156 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 1.7553,
+      "median_of_run_p95_ms": 2.0569,
+      "p95_min_ms": 1.8307,
+      "p95_max_ms": 4.8011,
+      "median_throughput_ops_sec": 506,
+      "errors_total": 0
+    },
+    "trusted_ipc_echo_256kib": {
+      "iterations_per_run": 100,
+      "notes": "262156 octets JSON aller + retour, 100 appels",
+      "median_of_run_p50_ms": 0.0277,
+      "median_of_run_p95_ms": 0.0361,
+      "p95_min_ms": 0.0297,
+      "p95_max_ms": 0.0556,
+      "median_throughput_ops_sec": 34542,
+      "errors_total": 0
+    },
+    "sandbox_ipc_concurrent_1": {
+      "iterations_per_run": 1,
+      "notes": "asyncio.gather(1) sur 1 subprocess, latence par appel (lock IPC inclus)",
+      "median_of_run_p50_ms": 0.0972,
+      "median_of_run_p95_ms": 0.0972,
+      "p95_min_ms": 0.0954,
+      "p95_max_ms": 0.1218,
+      "median_throughput_ops_sec": 8021,
+      "errors_total": 0
+    },
+    "sandbox_ipc_concurrent_10": {
+      "iterations_per_run": 10,
+      "notes": "asyncio.gather(10) sur 1 subprocess, latence par appel (lock IPC inclus)",
+      "median_of_run_p50_ms": 0.5913,
+      "median_of_run_p95_ms": 0.8099,
+      "p95_min_ms": 0.4786,
+      "p95_max_ms": 1.4643,
+      "median_throughput_ops_sec": 8207,
+      "errors_total": 0
+    },
+    "sandbox_ipc_concurrent_50": {
+      "iterations_per_run": 50,
+      "notes": "asyncio.gather(50) sur 1 subprocess, latence par appel (lock IPC inclus)",
+      "median_of_run_p50_ms": 2.0614,
+      "median_of_run_p95_ms": 2.4853,
+      "p95_min_ms": 2.2337,
+      "p95_max_ms": 3.8925,
+      "median_throughput_ops_sec": 13240,
+      "errors_total": 0
+    },
+    "ipc_envelope_json_roundtrip_1kib": {
+      "iterations_per_run": 2000,
+      "notes": "dumps(requ\u00eate)+loads(r\u00e9ponse), 1157 octets, aucun process",
+      "median_of_run_p50_ms": 0.0056,
+      "median_of_run_p95_ms": 0.006,
+      "p95_min_ms": 0.0059,
+      "p95_max_ms": 0.0074,
+      "median_throughput_ops_sec": 176748,
+      "errors_total": 0
+    },
+    "ipc_envelope_json_roundtrip_16kib": {
+      "iterations_per_run": 2000,
+      "notes": "dumps(requ\u00eate)+loads(r\u00e9ponse), 16517 octets, aucun process",
+      "median_of_run_p50_ms": 0.039,
+      "median_of_run_p95_ms": 0.0425,
+      "p95_min_ms": 0.0418,
+      "p95_max_ms": 0.0528,
+      "median_throughput_ops_sec": 25286,
+      "errors_total": 0
+    },
+    "ipc_envelope_json_roundtrip_32kib": {
+      "iterations_per_run": 2000,
+      "notes": "dumps(requ\u00eate)+loads(r\u00e9ponse), 32901 octets, aucun process",
+      "median_of_run_p50_ms": 0.0743,
+      "median_of_run_p95_ms": 0.0814,
+      "p95_min_ms": 0.0757,
+      "p95_max_ms": 0.1104,
+      "median_throughput_ops_sec": 13341,
+      "errors_total": 0
+    },
+    "ipc_envelope_json_roundtrip_56kib": {
+      "iterations_per_run": 2000,
+      "notes": "dumps(requ\u00eate)+loads(r\u00e9ponse), 57477 octets, aucun process",
+      "median_of_run_p50_ms": 0.1283,
+      "median_of_run_p95_ms": 0.1402,
+      "p95_min_ms": 0.1376,
+      "p95_max_ms": 0.1822,
+      "median_throughput_ops_sec": 7735,
+      "errors_total": 0
+    },
+    "ipc_envelope_json_roundtrip_64kib": {
+      "iterations_per_run": 2000,
+      "notes": "dumps(requ\u00eate)+loads(r\u00e9ponse), 65669 octets, aucun process",
+      "median_of_run_p50_ms": 0.1429,
+      "median_of_run_p95_ms": 0.1576,
+      "p95_min_ms": 0.1485,
+      "p95_max_ms": 0.2216,
+      "median_throughput_ops_sec": 6869,
+      "errors_total": 0
+    },
+    "ipc_envelope_json_roundtrip_128kib": {
+      "iterations_per_run": 2000,
+      "notes": "dumps(requ\u00eate)+loads(r\u00e9ponse), 131205 octets, aucun process",
+      "median_of_run_p50_ms": 0.287,
+      "median_of_run_p95_ms": 0.3114,
+      "p95_min_ms": 0.3059,
+      "p95_max_ms": 0.4622,
+      "median_throughput_ops_sec": 3421,
+      "errors_total": 0
+    },
+    "ipc_envelope_json_roundtrip_256kib": {
+      "iterations_per_run": 2000,
+      "notes": "dumps(requ\u00eate)+loads(r\u00e9ponse), 262277 octets, aucun process",
+      "median_of_run_p50_ms": 0.644,
+      "median_of_run_p95_ms": 0.7582,
+      "p95_min_ms": 0.616,
+      "p95_max_ms": 4.3306,
+      "median_throughput_ops_sec": 1565,
+      "errors_total": 0
+    },
+    "ipc_envelope_json_roundtrip_512kib": {
+      "iterations_per_run": 2000,
+      "notes": "dumps(requ\u00eate)+loads(r\u00e9ponse), 524421 octets, aucun process",
+      "median_of_run_p50_ms": 1.3724,
+      "median_of_run_p95_ms": 2.5567,
+      "p95_min_ms": 1.2619,
+      "p95_max_ms": 13.7381,
+      "median_throughput_ops_sec": 641,
+      "errors_total": 0
+    }
+  }
+}

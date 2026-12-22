@@ -1034,7 +1034,27 @@ async def _run(plugin_dir: Path) -> bool:
     if hasattr(plugin, "on_load"):
         await plugin.on_load()
 
-    reader = asyncio.StreamReader()
+    # Limite du lecteur stdin. Sans `limit` explicite, asyncio retient 64 Kio :
+    # toute requête ≥ 64 Kio faisait lever `readline()` ci-dessous, le worker
+    # l'écartait et passait au message suivant SANS répondre, et l'appelant
+    # attendait tout son `timeout_seconds` (30 s par défaut) avant un
+    # IPCTimeoutError + recyclage — alors que la limite annoncée du canal est de
+    # 512 Kio. Le plafond n'était donc tenu que dans le sens réponse, dont le
+    # lecteur stdout avait été relevé (`process_manager._spawn`), pas ici.
+    #
+    # La valeur vient de `ipc.STREAM_READER_LIMIT` via l'environnement : ce
+    # module est une FEUILLE et ne peut pas importer `ipc.py` (garde
+    # `test_sandbox_worker_imports.py`). Le défaut ne sert qu'au worker lancé
+    # hors de `_spawn` (tests, exécution manuelle) ; `_SANDBOX_*` est filtré de
+    # `manifest.env`, un plugin ne peut donc pas le forcer.
+    try:
+        ipc_limit = int(os.environ.get("_SANDBOX_MAX_IPC_BYTES", "0"))
+    except ValueError:
+        ipc_limit = 0
+    if ipc_limit <= 0:
+        ipc_limit = 512 * 1024 + 4096
+
+    reader = asyncio.StreamReader(limit=ipc_limit)
     protocol = asyncio.StreamReaderProtocol(reader)
     loop = asyncio.get_running_loop()
 
@@ -1057,11 +1077,18 @@ async def _run(plugin_dir: Path) -> bool:
         except (asyncio.IncompleteReadError, EOFError):
             break
         except ValueError as e:
-            # Ligne IPC plus longue que la limite du StreamReader (défaut
-            # 64 KiB) : readline() nettoie déjà son buffer interne avant de
-            # relever cette ValueError. Sans ce catch, une seule requête trop
-            # grosse tuait tout le worker (et donc toutes les requêtes en
-            # cours/à venir pour ce plugin), pas seulement celle-là.
+            # Ligne IPC plus longue que `ipc_limit` : readline() nettoie déjà
+            # son buffer interne avant de relever cette ValueError. Sans ce
+            # catch, une seule requête trop grosse tuait tout le worker (et donc
+            # toutes les requêtes en cours/à venir pour ce plugin), pas
+            # seulement celle-là.
+            #
+            # Défense en profondeur depuis que `IPCChannel._send_recv` refuse la
+            # requête avant écriture : un appelant légitime n'atteint plus cette
+            # branche. Y arriver signifie une écriture directe sur le stdin du
+            # worker ou une limite désaccordée entre les deux côtés du canal.
+            # Impossible de répondre ici : la ligne n'a jamais été désérialisée,
+            # donc son ipc_id est inconnu et aucune réponse ne serait acceptée.
             logger.warning("ipc line too long, skipped", error=str(e))
             continue
 
