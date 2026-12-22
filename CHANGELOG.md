@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **IPC sandbox — la limite de 512 Kio n'était tenue que dans le sens réponse.** Toute requête de 64 Kio ou plus n'obtenait **aucune réponse** : `process_manager._spawn` relevait bien le lecteur stdout du kernel à 512 Kio + 4096, mais `worker.py` lisait stdin avec un `asyncio.StreamReader()` laissé au défaut asyncio de 64 Kio. `readline()` levait, le worker journalisait `ipc line too long, skipped` et passait au message suivant **sans répondre** ; l'appelant attendait alors tout son `timeout_seconds` (30 s par défaut) avant un `IPCTimeoutError`, qui déclenchait en prime le recyclage d'un worker pourtant sain. Une taille parfaitement légale au regard de la limite annoncée échouait donc en pendaison de 30 secondes.
+  - Mesuré avant correctif : 56 Kio et 60 Kio répondaient, 64 Kio plus du tout. Au-delà d'environ 128 Kio, le fragment de fin de ligne était relu comme une nouvelle ligne IPC — sans pouvoir porter un couple `ipc_id`/`ipc_token` valide (l'authentification de 2.11.0 tenait, ce n'était **pas** un contournement d'authentification), mais en désynchronisant le canal.
+  - Le lecteur stdin du worker reçoit désormais la même limite que le lecteur stdout du kernel, transmise par `_SANDBOX_MAX_IPC_BYTES` depuis la nouvelle constante `ipc.STREAM_READER_LIMIT` plutôt que dupliquée : `worker.py` est un module feuille et ne peut pas importer `ipc.py`, et c'est précisément la divergence silencieuse entre les deux côtés qui constituait le bug.
+  - Une requête qui dépasse réellement la limite est maintenant refusée **avant** toute écriture sur stdin (`IPCMessageTooLarge`), convertie en `{"status": "error", "code": "ipc_message_too_large"}` sur le modèle du quota disque. Le worker n'ayant rien reçu, il n'est plus recyclé et le canal reste utilisable pour l'appel suivant — échec immédiat et explicite au lieu d'un timeout de 30 secondes.
+  - `IPCChannel` distingue désormais `max_input_size` (requêtes) de `max_output_size` (réponses) : confondre les deux sens est l'erreur d'origine, restreindre la réponse ne doit pas restreindre la requête.
+
+### Added
+- **Suite de benchmarks `sandbox`** (`scripts/benchmarks.py --suite sandbox`) — mesure le chemin IPC sandbox (subprocess + JSON par ligne), que la baseline existante ne couvrait pas : elle ne mesurait que l'appel *trusted* in-process. Chaque mesure sandbox est doublée de son équivalent trusted dans le même boot, et le coût du codec JSON est isolé du coût de la frontière de process. Référence : `roadmap/sandbox-ipc-baseline-2026-12-22.json` (5 exécutions indépendantes). C'est cette suite qui a mis au jour le plafond de 64 Kio ci-dessus.
+
 ## [2.11.2] - 2026-12-10
 
 Première version à porter `tenancy.public_paths`. Le tag `v2.11.1` n'a jamais abouti et reste sur un commit non publiable — les règles du dépôt interdisant de déplacer un tag, le correctif sort sous le numéro suivant.
