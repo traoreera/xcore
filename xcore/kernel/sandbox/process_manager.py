@@ -230,7 +230,9 @@ class SandboxProcessManager:
             # group='sandbox'
         )
         self._channel = IPCChannel(
-            self._process, timeout=self.manifest.resources.timeout_seconds
+            self._process,
+            timeout=self.manifest.resources.timeout_seconds,
+            max_concurrency=getattr(self.manifest.resources, "max_concurrency", 1),
         )
 
     async def _ping_check(self) -> None:

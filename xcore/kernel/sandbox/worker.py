@@ -1071,6 +1071,58 @@ async def _run(plugin_dir: Path) -> bool:
 
     logger.info("sandbox worker ready, listening on stdin")
 
+    # Un handler = une tâche. La boucle ci-dessous ne fait que LIRE : elle reste
+    # disponible pendant qu'un handler attend (I/O, sleep), ce qui permet
+    #   - de répondre aux `ping` de la sonde de santé pendant un appel long —
+    #     avant, la sonde attendait derrière l'appel en cours, expirait, et le
+    #     kernel recyclait le worker en plein appel ;
+    #   - d'exécuter plusieurs handlers de front quand le kernel l'autorise
+    #     (`resources.max_concurrency`, 1 par défaut : le kernel n'envoie alors
+    #     la requête suivante qu'après la réponse à la précédente).
+    # Le nombre de handlers simultanés est borné par le KERNEL, pas ici.
+    in_flight: set[asyncio.Task] = set()
+
+    async def _serve(action: str, payload, trace_id, ipc_id, ipc_token) -> None:
+        nonlocal recycle
+        response: dict
+        try:
+            # Budget CPU réarmé à chaque démarrage de handler. Avec plusieurs
+            # handlers de front il borne le CPU consommé depuis le DERNIER
+            # démarrage, plus par requête ; un handler qui monopolise le CPU
+            # bloque la boucle, donc aucun autre ne démarre pour le réarmer.
+            _arm_cpu_budget()
+            result = await plugin.handle(action, payload)
+            response = (
+                result
+                if isinstance(result, dict)
+                else {"status": "ok", "result": result}
+            )
+        except PermissionError as e:
+            logger.error("sandbox filesystem violation", error=str(e))
+            response = {
+                "status": "error",
+                "msg": str(e),
+                "code": "filesystem_denied",
+            }
+        except Exception as e:
+            logger.exception("handler error", action=action, trace_id=trace_id)
+            response = {"status": "error", "msg": str(e), "code": "handler_error"}
+
+        _stamp_ipc(response, ipc_id, ipc_token)
+        _send(transport, response)
+
+        if not recycle and _needs_recycle():
+            logger.info(
+                "cpu ceiling nearly reached, recycling worker",
+                consumed_s=round(_cpu_consumed(), 1),
+                lifetime_s=_cpu_lifetime_s,
+            )
+            recycle = True
+            # Réveille la boucle de lecture (bloquée dans readline) : elle
+            # s'arrête, les handlers déjà en cours terminent et répondent, puis
+            # le worker sort avec RECYCLE_EXIT_CODE.
+            reader.feed_eof()
+
     while True:
         try:
             line = await reader.readline()
@@ -1092,18 +1144,16 @@ async def _run(plugin_dir: Path) -> bool:
             logger.warning("ipc line too long, skipped", error=str(e))
             continue
 
-        if not line:
+        if not line or recycle:
+            # `recycle` : le plafond de CPU est presque atteint, une requête
+            # déjà reçue ne pourrait plus avoir son budget complet. Elle n'est
+            # pas servie — le kernel voit la fin du worker et le relance.
             break
 
         raw = line.decode("utf-8", errors="replace").strip()
         if not raw:
             continue
 
-        response: dict
-        action = ""
-        trace_id = None
-        ipc_id = None
-        ipc_token = None
         try:
             msg = json.loads(raw)
             action = msg.get("action", "")
@@ -1111,51 +1161,54 @@ async def _run(plugin_dir: Path) -> bool:
             trace_id = _trace_id_from_carrier(msg.get("trace_context"))
             ipc_id = msg.get("ipc_id")
             ipc_token = msg.get("ipc_token")
-
-            if action == "ping":
-                response = {"status": "ok", "pong": True}
-            elif action == "shutdown":
-                response = {"status": "ok", "msg": "shutdown"}
-                _stamp_ipc(response, ipc_id, ipc_token)
-                _send(transport, response)
-                break
-            else:
-                _arm_cpu_budget()
-                result = await plugin.handle(action, payload)
-                response = (
-                    result
-                    if isinstance(result, dict)
-                    else {"status": "ok", "result": result}
-                )
-
-        except PermissionError as e:
-            logger.error("sandbox filesystem violation", error=str(e))
-            response = {
-                "status": "error",
-                "msg": str(e),
-                "code": "filesystem_denied",
-            }
         except json.JSONDecodeError as e:
             response = {
                 "status": "error",
                 "msg": f"JSON invalide : {e}",
                 "code": "json_error",
             }
+            _stamp_ipc(response, None, None)
+            _send(transport, response)
+            continue
         except Exception as e:
-            logger.exception("handler error", action=action, trace_id=trace_id)
+            # JSON valide mais pas un objet (liste, nombre…) : même réponse
+            # d'erreur qu'avant, sans identifiant à renvoyer.
             response = {"status": "error", "msg": str(e), "code": "handler_error"}
+            _stamp_ipc(response, None, None)
+            _send(transport, response)
+            continue
 
-        _stamp_ipc(response, ipc_id, ipc_token)
-        _send(transport, response)
+        if action == "ping":
+            response = {"status": "ok", "pong": True}
+            _stamp_ipc(response, ipc_id, ipc_token)
+            _send(transport, response)
+            continue
 
-        if _needs_recycle():
-            logger.info(
-                "cpu ceiling nearly reached, recycling worker",
-                consumed_s=round(_cpu_consumed(), 1),
-                lifetime_s=_cpu_lifetime_s,
-            )
-            recycle = True
+        if action == "shutdown":
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
+            response = {"status": "ok", "msg": "shutdown"}
+            _stamp_ipc(response, ipc_id, ipc_token)
+            _send(transport, response)
             break
+
+        # Démarrage IMMÉDIAT (`eager_start`) : le handler s'exécute tout de suite
+        # jusqu'à son premier `await` bloquant. S'il termine sans jamais
+        # attendre, la réponse est déjà partie et aucune tâche n'est planifiée —
+        # un handler trivial ne paie donc pas un tour de boucle de plus qu'avant.
+        task = asyncio.Task(
+            _serve(action, payload, trace_id, ipc_id, ipc_token),
+            loop=loop,
+            eager_start=True,
+        )
+        if not task.done():
+            in_flight.add(task)
+            task.add_done_callback(in_flight.discard)
+
+    # Fin de boucle (EOF, shutdown ou recyclage) : les handlers encore en cours
+    # terminent et envoient leur réponse avant l'arrêt du plugin.
+    if in_flight:
+        await asyncio.gather(*in_flight, return_exceptions=True)
 
     if hasattr(plugin, "on_unload"):
         try:

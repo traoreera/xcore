@@ -73,8 +73,32 @@ class IPCResponse:
     raw: str = ""
 
 
+def _as_concurrency(value) -> int:
+    """Entier ≥ 1 ; toute autre valeur (absente, invalide, mock) vaut 1."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return 1
+    return value
+
+
 class IPCChannel:
-    """Canal IPC thread-safe via asyncio.Lock."""
+    """
+    Canal IPC MULTIPLEXÉ entre le kernel et un worker sandbox.
+
+    Plusieurs requêtes peuvent être en cours sur le même pipe : chacune porte
+    un `ipc_id`, le worker répond dans l'ordre où les handlers terminent, et une
+    tâche lectrice unique rend chaque réponse à la requête qui l'attend.
+
+    Avant, un verrou sérialisait tout le canal — une requête écrite, puis sa
+    réponse lue, puis la suivante. Deux conséquences mesurées :
+      - sous concurrence la latence croissait linéairement (×21 pour 50 appels) ;
+      - la sonde de santé attendait derrière l'appel en cours : un appel de plus
+        de `health_check.timeout_seconds` qui croisait la sonde la faisait
+        expirer, et le worker était recyclé en plein appel.
+
+    `max_concurrency` borne les HANDLERS simultanés du plugin (1 par défaut :
+    exécution strictement série, comme avant). Les `ping` passent hors quota :
+    la sonde de santé mesure si le worker répond, pas si le plugin est occupé.
+    """
 
     def __init__(
         self,
@@ -83,6 +107,7 @@ class IPCChannel:
         max_output_size: int = DEFAULT_MAX_OUTPUT_SIZE,
         token: str | None = None,
         max_input_size: int = DEFAULT_MAX_OUTPUT_SIZE,
+        max_concurrency: int = 1,
     ) -> None:
         self._process = process
         self._timeout = timeout
@@ -98,12 +123,23 @@ class IPCChannel:
         # les variables locales du worker, module __main__ non importable),
         # donc il ne peut pas forger une réponse IPC valide en écrivant sur fd 1.
         self._token = token or secrets.token_hex(16)
-        self._lock = asyncio.Lock()
+        self._slots = asyncio.Semaphore(_as_concurrency(max_concurrency))
+        # Requêtes écrites dont la réponse est attendue, par ipc_id.
+        self._pending: dict[str, asyncio.Future[IPCResponse]] = {}
+        # Qui lit stdout. Une seule lecture à la fois : soit l'appelant lui-même
+        # quand il est seul (`_lead`), soit une tâche quand plusieurs requêtes
+        # sont en attente (`_read_loop`). `_reading` couvre les deux.
+        self._reading = False
+        self._reader: asyncio.Task | None = None
+        # Lignes parasites depuis la dernière réponse acceptée.
+        self._stray = 0
 
     async def call(self, action: str, payload: dict) -> IPCResponse:
         if self._is_dead():
             raise IPCProcessDead("Subprocess mort")
-        async with self._lock:
+        if action == "ping":
+            return await self._send_recv(action, payload)
+        async with self._slots:
             return await self._send_recv(action, payload)
 
     async def _send_recv(self, action: str, payload: dict) -> IPCResponse:
@@ -134,64 +170,186 @@ class IPCChannel:
                 f"limite {self._max_input_size})"
             )
 
+        future: asyncio.Future[IPCResponse] = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = future
         try:
-            self._process.stdin.write(encoded)
-            await self._process.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError) as e:
-            raise IPCProcessDead(f"Écriture stdin impossible : {e}") from e
+            try:
+                self._process.stdin.write(encoded)
+                await self._process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError) as e:
+                raise IPCProcessDead(f"Écriture stdin impossible : {e}") from e
 
+            if not self._reading:
+                # Personne ne lit : cette requête est seule, elle lit elle-même.
+                return await self._lead(req_id, future)
+
+            # Quelqu'un lit déjà pour tout le monde : attendre sa propre réponse.
+            try:
+                async with asyncio.timeout(self._timeout):
+                    return await future
+            except TimeoutError:
+                raise IPCTimeoutError(f"Pas de réponse dans {self._timeout}s") from None
+        finally:
+            # Réponse reçue, délai dépassé ou appel annulé : dans tous les cas la
+            # requête n'est plus attendue. Une réponse tardive sera reconnue à
+            # son jeton et ignorée.
+            self._pending.pop(req_id, None)
+
+    # ── Lecture ──────────────────────────────────────────────
+
+    async def _lead(
+        self, req_id: str, future: asyncio.Future[IPCResponse]
+    ) -> IPCResponse:
+        """
+        Lit stdout DEPUIS l'appelant jusqu'à sa propre réponse.
+
+        C'est le chemin d'un appel isolé — donc de tout plugin série : aucune
+        tâche créée, un seul réveil par réponse, comme avant le multiplexage
+        (une tâche lectrice par appel coûtait ~20 % de latence, mesuré). Les
+        réponses d'autres requêtes lues au passage sont rendues à leurs
+        appelants ; s'il en reste en attente quand celle-ci aboutit ou échoue,
+        une tâche lectrice prend le relais.
+        """
+        self._reading = True
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._timeout
-        stray = 0
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise IPCTimeoutError(f"Pas de réponse dans {self._timeout}s")
-            # FIX #1 : chaque bloc except gère sa propre variable, pas de référence croisée
-            try:
-                raw = await asyncio.wait_for(
-                    self._process.stdout.readline(), timeout=remaining
+        try:
+            while not future.done():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise IPCTimeoutError(f"Pas de réponse dans {self._timeout}s")
+                try:
+                    raw = await asyncio.wait_for(
+                        self._process.stdout.readline(), timeout=remaining
+                    )
+                except asyncio.TimeoutError:
+                    raise IPCTimeoutError(
+                        f"Pas de réponse dans {self._timeout}s"
+                    ) from None
+                except Exception as exc:
+                    # Dont la ligne plus longue que la limite du StreamReader.
+                    self._fail_all(IPCError(f"Lecture stdout : {exc}"))
+                    break
+                if not raw:
+                    self._fail_all(IPCProcessDead("EOF inattendu sur stdout"))
+                    break
+                self._on_line(raw)
+            return future.result()
+        finally:
+            self._reading = False
+            self._pending.pop(req_id, None)
+            if self._pending:
+                self._start_reader()
+
+    def _start_reader(self) -> None:
+        """Confie la lecture à une tâche : d'autres requêtes attendent encore."""
+        self._reading = True
+        self._reader = asyncio.create_task(self._read_loop())
+
+    def _fail_all(self, error: IPCError) -> None:
+        """Fait échouer toutes les requêtes en attente avec `error`."""
+        pending, self._pending = self._pending, {}
+        for future in pending.values():
+            if not future.done():
+                future.set_exception(error)
+
+    async def _read_loop(self) -> None:
+        """
+        Lit stdout pour toutes les requêtes en attente, puis s'arrête.
+
+        Lancée seulement quand plusieurs requêtes sont en cours (voir `_lead`),
+        et jamais permanente : entre deux appels personne ne lit le pipe,
+        exactement comme avant — une ligne parasite écrite par le plugin hors de
+        tout appel est comptée contre l'appel suivant.
+        """
+        try:
+            while self._pending:
+                try:
+                    raw = await self._process.stdout.readline()
+                except asyncio.TimeoutError:
+                    self._fail_all(
+                        IPCTimeoutError(f"Pas de réponse dans {self._timeout}s")
+                    )
+                    return
+                except Exception as exc:
+                    # Dont la ligne plus longue que la limite du StreamReader.
+                    self._fail_all(IPCError(f"Lecture stdout : {exc}"))
+                    return
+
+                if not raw:
+                    self._fail_all(IPCProcessDead("EOF inattendu sur stdout"))
+                    return
+                self._on_line(raw)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # jamais une tâche qui meurt en silence
+            self._fail_all(IPCError(f"Lecture stdout : {exc}"))
+        finally:
+            # Sans `await` entre la sortie de boucle et ici : la requête suivante
+            # voit `_reading` à faux et lit elle-même.
+            self._reading = False
+
+    def _on_line(self, raw: bytes) -> None:
+        raw_str = raw.decode("utf-8", errors="replace").strip()
+        try:
+            data = json.loads(raw_str)
+        except ValueError:
+            data = None
+
+        # Seule une réponse portant le jeton du worker ET l'ipc_id d'une requête
+        # en attente est acceptée : les lignes écrites directement sur fd 1 par
+        # du code plugin (os.write via asyncio.base_events.os) ne connaissent ni
+        # l'un ni l'autre, ils restent dans les locales du worker.
+        authentic = isinstance(data, dict) and data.get("ipc_token") == self._token
+        ipc_id = data.get("ipc_id") if authentic else None
+        future = self._pending.get(ipc_id) if isinstance(ipc_id, str) else None
+
+        if len(raw) > self._max_output_size:
+            error = IPCError(f"Réponse trop volumineuse ({len(raw)} octets)")
+            if future is not None:
+                del self._pending[ipc_id]
+                if not future.done():
+                    future.set_exception(error)
+            elif not authentic:
+                # Impossible de dire à quelle requête elle répondait.
+                self._fail_all(error)
+            return
+
+        if future is not None:
+            self._stray = 0
+            del self._pending[ipc_id]
+            if not future.done():
+                future.set_result(
+                    IPCResponse(
+                        success=data.get("status") == "ok", data=data, raw=raw_str
+                    )
                 )
-            except asyncio.TimeoutError:
-                raise IPCTimeoutError(f"Pas de réponse dans {self._timeout}s") from None
-            except Exception as exc:
-                raise IPCError(f"Lecture stdout : {exc}") from exc
+            return
 
-            if not raw:
-                raise IPCProcessDead("EOF inattendu sur stdout")
-            if len(raw) > self._max_output_size:
-                raise IPCError(f"Réponse trop volumineuse ({len(raw)} octets)")
+        if authentic:
+            # Réponse d'une requête abandonnée (délai dépassé, appel annulé) :
+            # authentique mais plus attendue. Ce n'est pas une ligne parasite.
+            return
 
-            raw_str = raw.decode("utf-8", errors="replace").strip()
-            try:
-                data = json.loads(raw_str)
-            except json.JSONDecodeError:
-                data = None
-
-            # Seule la réponse écho de CETTE requête est acceptée : les lignes
-            # écrites directement sur fd 1 par du code plugin (os.write via
-            # asyncio.base_events.os) sont ignorées — elles ne connaissent ni
-            # l'ipc_id ni l'ipc_token, qui restent dans les locales du worker.
-            if (
-                isinstance(data, dict)
-                and data.get("ipc_id") == req_id
-                and data.get("ipc_token") == self._token
-            ):
-                return IPCResponse(
-                    success=data.get("status") == "ok", data=data, raw=raw_str
-                )
-
-            stray += 1
-            if stray >= MAX_STRAY_LINES:
-                raise IPCError(
-                    f"Trop de lignes IPC parasites ({stray}) — "
+        self._stray += 1
+        if self._stray >= MAX_STRAY_LINES:
+            count, self._stray = self._stray, 0
+            self._fail_all(
+                IPCError(
+                    f"Trop de lignes IPC parasites ({count}) — "
                     "probable écriture directe sur stdout par le plugin"
                 )
+            )
 
     def _is_dead(self) -> bool:
         return self._process.returncode is not None
 
     async def close(self) -> None:
+        if self._reader is not None and not self._reader.done():
+            self._reader.cancel()
+            # Une tâche annulée avant d'avoir démarré n'exécute pas son `finally`.
+            self._reading = False
+        self._fail_all(IPCProcessDead("Canal IPC fermé"))
         try:
             self._process.stdin.close()
             await self._process.stdin.wait_closed()

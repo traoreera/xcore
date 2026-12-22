@@ -99,6 +99,7 @@ resources:
   max_memory_mb: 256
   max_disk_mb: 50
   timeout_seconds: 10.0
+  max_concurrency: 1    # sandboxed only: handlers running at once
   rate_limit:
     calls: 1000
     period_seconds: 60
