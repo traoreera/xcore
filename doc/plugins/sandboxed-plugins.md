@@ -80,7 +80,38 @@ resources:
   max_memory_mb: 128
   max_disk_mb: 10
   timeout_seconds: 2.0
+  max_concurrency: 1   # handlers running at once (default: 1, strictly serial)
 ```
+
+---
+
+### Concurrency
+
+The kernel and the worker talk over a **multiplexed** channel: each request carries an id and the worker answers as handlers finish, in any order.
+
+By default a sandboxed plugin stays **strictly serial** (`resources.max_concurrency: 1`): the kernel sends the next request only after the previous one has been answered, so `handle()` is never re-entered. Raise `max_concurrency` to let several handlers run at once in the same worker:
+
+```yaml
+resources:
+  max_concurrency: 16
+```
+
+| Handler | 50 concurrent calls, serial | With `max_concurrency: 50` |
+|---------|-----------------------------|----------------------------|
+| Waits on I/O (2 ms) | each call waits for all the previous ones (≈ 66 ms per call) | waits overlap (≈ 3 ms per call) — about 20× the throughput |
+| Trivial | bounded by the transport | about 2× the throughput |
+| CPU-bound | no gain | no gain: one worker is one interpreter |
+
+!!! warning "With `max_concurrency` above 1, `handle()` is re-entrant"
+    Several calls can be suspended at an `await` at the same time. Any state your plugin keeps between two `await`s (instance attributes, module globals, files in `data/`) can be changed by another call in between. Guard it with an `asyncio.Lock`, or keep the default of 1.
+
+!!! note "The CPU budget is shared"
+    The per-request CPU budget is re-armed each time a handler starts. With several handlers in flight it bounds the CPU consumed since the *last* handler started, not per request.
+
+Health checks are answered by the worker itself, outside this limit: a long call no longer makes the health probe time out.
+
+!!! warning "A timed-out call still recycles the worker"
+    When a call exceeds `resources.timeout_seconds` the kernel restarts the worker, as before. With several calls in flight, the others fail with it. Size `timeout_seconds` for your slowest action.
 
 ---
 
@@ -124,6 +155,7 @@ Sandboxed plugins are managed by the `SandboxProcessManager`.
 
 !!! failure "DiskQuotaExceeded"
     The `data/` directory is monitored. If it exceeds `max_disk_mb`, further calls will be blocked.
+    Its size is measured in the background, not on every call: an overrun is seen at most about one second late.
     **Fix**: Delete old files in `data/` or increase the quota.
 
 ---
