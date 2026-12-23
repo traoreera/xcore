@@ -259,20 +259,31 @@ class TestTimeout:
 
         assert events == ["sleep-finally"]
 
-    async def test_the_deadline_counts_the_first_step(self, tmp_path):
+    async def test_the_deadline_counts_the_first_step(self, tmp_path, monkeypatch):
         """
-        0,15 s de calcul puis une attente, pour un délai de 0,25 s : le délai
-        tombe 0,10 s après le calcul, pas 0,25 s — l'échéance est comptée
-        depuis le début de l'appel, comme quand le minuteur était armé d'emblée.
+        0,15 s de calcul puis une attente, pour un délai de 0,25 s : l'échéance
+        armée à la première suspension tombe 0,25 s après le DÉBUT de l'appel,
+        pas 0,25 s après la suspension — comme quand le minuteur était armé
+        d'emblée. Vérifié sur l'échéance elle-même, pas au chronomètre : le
+        test ne dépend pas de la charge de la machine.
         """
         lm = await _loaded(tmp_path, timeout=0.25, loop_block_warn_ms=0)
-        started = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        armed = []
+        real = asyncio.timeout_at
+
+        def _spy(when):
+            armed.append(when)
+            return real(when)
+
+        monkeypatch.setattr(asyncio, "timeout_at", _spy)
+        started = loop.time()
 
         result = await lm.call("spin_then_sleep", {"spin": 0.15, "sleep": 5})
 
-        elapsed = time.perf_counter() - started
         assert result["code"] == "timeout"
-        assert 0.2 < elapsed < 0.36, elapsed
+        (deadline,) = armed
+        assert abs((deadline - started) - 0.25) < 0.05, deadline - started
 
     async def test_a_first_step_longer_than_the_timeout_fails_at_the_first_suspension(
         self, tmp_path
@@ -373,7 +384,9 @@ class TestLoopBlockReporting:
         assert len(_block_warnings(caplog)) == 1
 
     async def test_fast_handlers_are_not_reported(self, tmp_path, caplog):
-        lm = await _loaded(tmp_path, loop_block_warn_ms=40)
+        # Seuil large : la mesure est au chronomètre, une machine chargée peut
+        # suspendre le processus quelques dizaines de millisecondes.
+        lm = await _loaded(tmp_path, loop_block_warn_ms=2000)
         with caplog.at_level(logging.WARNING):
             await lm.call("sync", {})
             await lm.call("yield", {})

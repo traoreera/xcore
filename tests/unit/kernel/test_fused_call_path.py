@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -215,6 +216,21 @@ class _Backend:
 # ── Ce que l'on compare ─────────────────────────────────────────────────────
 
 
+_RETRY_IN = re.compile(r"Réessaie dans [0-9.]+s")
+
+
+def _without_clock(result):
+    """
+    Le refus du limiteur de débit annonce un délai calculé sur l'horloge
+    (« Réessaie dans 59.99s ») : deux exécutions du même scénario ne
+    l'arrondissent pas pareil dès que la machine met quelques millisecondes de
+    plus entre deux appels. Ce n'est pas une différence entre les deux chemins.
+    """
+    if isinstance(result, dict) and result.get("code") == "rate_limit_exceeded":
+        return {**result, "msg": _RETRY_IN.sub("Réessaie dans <t>s", result["msg"])}
+    return result
+
+
 async def _run(supervisor, name, calls) -> list:
     outcomes = []
     for call in calls:
@@ -229,7 +245,7 @@ async def _run(supervisor, name, calls) -> list:
                 token=call["token"],
                 principal=call["principal"],
             )
-            outcomes.append(("ok", result))
+            outcomes.append(("ok", _without_clock(result)))
         except Exception as e:  # noqa: BLE001 - type et message sont comparés
             outcomes.append(("raise", type(e).__name__, str(e)))
         # rien ne doit fuir d'un appel au suivant
