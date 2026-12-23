@@ -25,6 +25,41 @@ class RetryMiddleware(Middleware):
     Utilise la configuration 'runtime.retry' du manifeste du plugin.
     """
 
+    @staticmethod
+    def policy(handler) -> tuple[int, float]:
+        """(max_attempts, backoff_seconds) déclarés par le manifeste du plugin."""
+        manifest = getattr(handler, "manifest", None) if handler else None
+        retry_cfg = getattr(manifest, "runtime", None) if manifest else None
+        retry_params = getattr(retry_cfg, "retry", None) if retry_cfg else None
+        max_attempts = getattr(retry_params, "max_attempts", 1) if retry_params else 1
+        backoff = getattr(retry_params, "backoff_seconds", 0.0) if retry_params else 0.0
+        return max_attempts, backoff
+
+    @staticmethod
+    def is_transient(result) -> bool:
+        """Vrai si `result` est une erreur que l'on a le droit de retenter."""
+        return (
+            isinstance(result, dict)
+            and result.get("status") == "error"
+            and result.get("code") in _RETRYABLE_CODES
+        )
+
+    @staticmethod
+    def exhausted(plugin_name: str, attempts: int, last_err) -> dict:
+        """Journalise l'abandon et construit la réponse d'erreur finale."""
+        logger.error(
+            "all retries exhausted",
+            plugin=plugin_name,
+            attempts=attempts,
+            error=str(last_err),
+        )
+        return {
+            "status": "error",
+            "msg": str(last_err),
+            "code": "all_retries_failed",
+            "attempts": attempts,
+        }
+
     async def __call__(
         self,
         plugin_name: str,
@@ -34,12 +69,7 @@ class RetryMiddleware(Middleware):
         handler,
         **kwargs,
     ) -> dict:
-        manifest = getattr(handler, "manifest", None) if handler else None
-        retry_cfg = getattr(manifest, "runtime", None) if manifest else None
-
-        retry_params = getattr(retry_cfg, "retry", None) if retry_cfg else None
-        max_attempts = getattr(retry_params, "max_attempts", 1) if retry_params else 1
-        backoff = getattr(retry_params, "backoff_seconds", 0.0) if retry_params else 0.0
+        max_attempts, backoff = self.policy(handler)
 
         last_err = None
         for attempt in range(1, max_attempts + 1):
@@ -47,16 +77,9 @@ class RetryMiddleware(Middleware):
                 result = await next_call(
                     plugin_name, action, payload, handler, **kwargs
                 )
-
-                if (
-                    isinstance(result, dict)
-                    and result.get("status") == "error"
-                    and result.get("code") in _RETRYABLE_CODES
-                ):
+                if self.is_transient(result):
                     raise Exception(result.get("msg", "Transient error"))
-
                 return result
-
             except Exception as e:
                 last_err = e
                 if attempt < max_attempts:
@@ -71,15 +94,4 @@ class RetryMiddleware(Middleware):
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 60.0)
 
-        logger.error(
-            "all retries exhausted",
-            plugin=plugin_name,
-            attempts=max_attempts,
-            error=str(last_err),
-        )
-        return {
-            "status": "error",
-            "msg": str(last_err),
-            "code": "all_retries_failed",
-            "attempts": max_attempts,
-        }
+        return self.exhausted(plugin_name, max_attempts, last_err)

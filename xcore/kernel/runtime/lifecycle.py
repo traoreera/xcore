@@ -37,6 +37,8 @@ logger = get_logger("xcore.runtime.lifecycle")
 # tourne entre deux `await` — est signalé comme gelant le event loop (0 = off).
 _DEFAULT_LOOP_BLOCK_WARN_MS = 250
 _perf_counter = time.perf_counter
+# Aucune permission, aucun groupe : le cas de presque toutes les actions.
+_NO_REQUIREMENTS: tuple = ((), ())
 # Au plus un avertissement de gel par plugin sur cette fenêtre (secondes).
 _LOOP_BLOCK_LOG_INTERVAL_S = 10.0
 
@@ -459,7 +461,8 @@ class LifecycleManager:
                 yielded = aw.send(None)
             except StopIteration as stop:
                 # Terminé sans s'être suspendu : c'était son seul pas.
-                self._first_step_done(action, start, warn_ms)
+                if warn_ms > 0 and (_perf_counter() - start) * 1000 >= warn_ms:
+                    self._first_step_done(action, start, warn_ms)
                 result = stop.value
                 return (
                     result
@@ -537,6 +540,29 @@ class LifecycleManager:
 
         return (
             result if isinstance(result, dict) else {"status": "ok", "result": result}
+        )
+
+    def get_action_requirements(self, action: str) -> tuple:
+        """
+        `(permissions, groupes)` exigés par `action` — ce que rendent
+        `get_action_permissions` et `get_action_permission_groups`, en une seule
+        recherche de la méthode. Consulté à chaque appel du plugin.
+        Même prudence : rien d'exigé si indisponible, jamais d'exception.
+        """
+        instance = self._instance
+        if instance is None:
+            return _NO_REQUIREMENTS
+        if not getattr(instance, "_action_map_built", False):
+            build = getattr(instance, "_build_action_map", None)
+            if build is None:
+                return _NO_REQUIREMENTS
+            build()
+        method = getattr(instance, "_action_map", {}).get(action)
+        if method is None:
+            return _NO_REQUIREMENTS
+        return (
+            list(getattr(method, "_xcore_action_permissions", None) or []),
+            list(getattr(method, "_xcore_action_permission_groups", None) or []),
         )
 
     def get_action_permissions(self, action: str) -> list[str]:

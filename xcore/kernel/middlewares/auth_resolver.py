@@ -28,6 +28,25 @@ class AuthResolverMiddleware(Middleware):
     futur middleware de permissions par action qui consommerait `principal`.
     """
 
+    async def resolve(self, plugin_name, token):
+        """
+        Principal décodé depuis `token` par l'AuthBackend enregistré. None si
+        aucun backend n'est enregistré ou si le décodage échoue — jamais
+        d'exception.
+        """
+        backend = get_auth_backend()
+        if backend is None:
+            return None
+        try:
+            return await backend.decode_token(token)
+        except Exception as e:
+            logger.warning(
+                "échec résolution du principal",
+                plugin=plugin_name,
+                error=str(e),
+            )
+            return None
+
     async def __call__(
         self, plugin_name, action, payload, next_call, handler, **kwargs
     ):
@@ -35,17 +54,7 @@ class AuthResolverMiddleware(Middleware):
         principal = kwargs.get("principal")
 
         if principal is None and token is not None:
-            backend = get_auth_backend()
-            if backend is not None:
-                try:
-                    principal = await backend.decode_token(token)
-                except Exception as e:
-                    logger.warning(
-                        "échec résolution du principal",
-                        plugin=plugin_name,
-                        error=str(e),
-                    )
-                    principal = None
+            principal = await self.resolve(plugin_name, token)
 
         kwargs["principal"] = principal
         return await next_call(plugin_name, action, payload, handler, **kwargs)

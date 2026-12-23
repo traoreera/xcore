@@ -34,8 +34,24 @@ class MiddlewarePipeline:
     def __init__(self, middlewares: List[Middleware], final_handler: Callable):
         self._middlewares = list(middlewares)
         self._final_handler = final_handler
+        # Incrémentée à chaque modification de la chaîne : quiconque a dérivé
+        # quelque chose de cette pipeline sait ainsi si c'est encore valable.
+        self._version = 0
         # Compilation de la chaîne au démarrage pour minimiser l'overhead.
         self._compiled_chain = self._compile_pipeline(middlewares, final_handler)
+
+    @property
+    def version(self) -> int:
+        return self._version
+
+    @property
+    def final_handler(self) -> Callable:
+        return self._final_handler
+
+    @property
+    def final_step(self) -> Callable:
+        """Le dernier pas de la chaîne, tel que le reçoit le dernier middleware."""
+        return self._final_step
 
     def _compile_pipeline(
         self, middlewares: List[Middleware], final_handler: Callable
@@ -53,6 +69,7 @@ class MiddlewarePipeline:
         def _final_step(p_name: str, act: str, pay: dict, h: Any, **kw):
             return final_handler(p_name, act, pay, handler=h, **kw)
 
+        self._final_step = _final_step
         current = _final_step
         for mw in reversed(middlewares):
 
@@ -71,6 +88,7 @@ class MiddlewarePipeline:
             self._middlewares.insert(0, middleware)
         else:
             self._middlewares.append(middleware)
+        self._version += 1
         self._compiled_chain = self._compile_pipeline(
             self._middlewares, self._final_handler
         )

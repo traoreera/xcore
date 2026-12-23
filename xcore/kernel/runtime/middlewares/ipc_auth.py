@@ -61,23 +61,14 @@ class IPCAuthMiddleware(Middleware):
             else _DEFAULT_VIRTUAL_PLUGINS
         )
 
-    async def __call__(
-        self,
-        plugin_name: str,
-        action: str,
-        payload: dict,
-        next_call: Callable[..., Awaitable[dict]],
-        handler,
-        **kwargs,
-    ) -> dict:
-        # `caller` retiré de kwargs pour ne pas polluer les handlers en aval.
-        caller: str | None = kwargs.pop("caller", None)
-        req_id: str = kwargs.get("request_id", "-")
-
-        # ── 1. Appel HTTP direct (pas IPC) ───────────────────────────────────
-        if caller is None:
-            return await next_call(plugin_name, action, payload, handler, **kwargs)
-
+    def refuse(
+        self, plugin_name: str, action: str, caller: str, req_id: str = "-"
+    ) -> dict | None:
+        """
+        Réponse de refus si le plugin `caller` n'a pas le droit de joindre
+        `plugin_name` par IPC, sinon None. `caller` n'est jamais None ici : un
+        appel sans appelant (HTTP direct) n'est pas un appel IPC.
+        """
         # ── 2. Enforcement désactivé ──────────────────────────────────────────
         if not self._enforce:
             logger.debug(
@@ -87,7 +78,7 @@ class IPCAuthMiddleware(Middleware):
                 action,
                 req_id,
             )
-            return await next_call(plugin_name, action, payload, handler, **kwargs)
+            return None
 
         # ── 3. Plugin virtuel (ex: xcore) ─────────────────────────────────────
         if plugin_name in self._virtual_plugins:
@@ -98,7 +89,7 @@ class IPCAuthMiddleware(Middleware):
                 action,
                 req_id,
             )
-            return await next_call(plugin_name, action, payload, handler, **kwargs)
+            return None
 
         # ── 4. Manifest introuvable ───────────────────────────────────────────
         manifest = self._loader.get_manifest(plugin_name)
@@ -137,7 +128,7 @@ class IPCAuthMiddleware(Middleware):
                 action,
                 req_id,
             )
-            return await next_call(plugin_name, action, payload, handler, **kwargs)
+            return None
 
         # ── 7. Deny-by-default (liste vide) ──────────────────────────────────
         if not allowed:
@@ -171,6 +162,27 @@ class IPCAuthMiddleware(Middleware):
             action,
             req_id,
         )
+        return None
+
+    async def __call__(
+        self,
+        plugin_name: str,
+        action: str,
+        payload: dict,
+        next_call: Callable[..., Awaitable[dict]],
+        handler,
+        **kwargs,
+    ) -> dict:
+        # `caller` retiré de kwargs pour ne pas polluer les handlers en aval.
+        caller: str | None = kwargs.pop("caller", None)
+
+        # ── 1. Appel HTTP direct (pas IPC) : rien à vérifier ─────────────────
+        if caller is not None:
+            refused = self.refuse(
+                plugin_name, action, caller, kwargs.get("request_id", "-")
+            )
+            if refused is not None:
+                return refused
         return await next_call(plugin_name, action, payload, handler, **kwargs)
 
 
