@@ -442,7 +442,11 @@ class LifecycleManager:
         )
         try:
             if timeout > 0:
-                result = await asyncio.wait_for(watched, timeout=timeout)
+                # `asyncio.timeout` directement : `wait_for` n'est qu'une coroutine
+                # de plus autour du même gestionnaire de contexte (Python ≥ 3.12),
+                # donc un cadre et un appel de trop à chaque appel de plugin.
+                async with asyncio.timeout(timeout):
+                    result = await watched
             else:
                 # Pas de délai : pas d'enveloppe. `wait_for(timeout=None)` coûte encore
                 # ~0,75 µs par appel pour ne rien faire (mesuré hors cProfile, #315).

@@ -45,21 +45,20 @@ class MiddlewarePipeline:
         Évite de redéfinir la fonction récursive _chain à chaque appel.
         """
 
-        async def _final_step(p_name: str, act: str, pay: dict, h: Any, **kw) -> dict:
-            return await final_handler(p_name, act, pay, handler=h, **kw)
+        # Les pas sont des fonctions ORDINAIRES qui rendent la coroutine du
+        # middleware, pas des coroutines qui l'attendent : un `async def` ici
+        # n'ajoutait rien d'autre qu'un cadre de coroutine par étage, soit huit
+        # de plus par appel de plugin pour sept middlewares. L'appelant fait
+        # `await next_call(...)` dans les deux cas.
+        def _final_step(p_name: str, act: str, pay: dict, h: Any, **kw):
+            return final_handler(p_name, act, pay, handler=h, **kw)
 
         current = _final_step
         for mw in reversed(middlewares):
 
             def _make_step(m: Middleware, next_step: Callable):
-                async def _step(
-                    p_name: str,
-                    act: str,
-                    pay: dict,
-                    h: Any,
-                    **kw,
-                ) -> dict:
-                    return await m(p_name, act, pay, next_step, h, **kw)
+                def _step(p_name: str, act: str, pay: dict, h: Any, **kw):
+                    return m(p_name, act, pay, next_step, h, **kw)
 
                 return _step
 
