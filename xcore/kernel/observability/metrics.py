@@ -50,26 +50,47 @@ class Gauge:
 
 @dataclass
 class Histogram:
+    """
+    Histogramme en mémoire : nombre d'observations et leur somme.
+
+    État en O(1). Avant, chaque observation était ajoutée à une liste jamais
+    purgée : `plugin_latency_seconds` reçoit une valeur par appel de plugin,
+    donc le registre par défaut grossissait d'un flottant par appel, pour
+    toujours (~32 octets par appel, mesuré), et `sum`/`mean` reparcouraient
+    toute la liste à chaque lecture.
+    """
+
     name: str
     buckets: list[float] = field(
         default_factory=lambda: [0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1, 5, 10]
     )
-    _observations: list[float] = field(default_factory=list)
+    _count: int = 0
+    # Somme compensée (Neumaier) : mêmes résultats que `sum()` sur la liste
+    # des observations, qui compense aussi depuis Python 3.12.
+    _sum: float = 0.0
+    _compensation: float = 0.0
 
     def observe(self, v: float) -> None:
-        self._observations.append(v)
+        self._count += 1
+        total = self._sum
+        t = total + v
+        if abs(total) >= abs(v):
+            self._compensation += (total - t) + v
+        else:
+            self._compensation += (v - t) + total
+        self._sum = t
 
     @property
     def count(self) -> int:
-        return len(self._observations)
+        return self._count
 
     @property
     def sum(self) -> float:
-        return sum(self._observations)
+        return self._sum + self._compensation
 
     @property
     def mean(self) -> float:
-        return self.sum / self.count if self.count else 0.0
+        return self.sum / self._count if self._count else 0.0
 
 
 class MetricsRegistry:

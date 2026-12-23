@@ -149,14 +149,20 @@ class PermissionEngine:
         emit_event: bool = True,
         cache_hit: bool = False,
     ) -> None:
-        entry = {
-            "plugin": plugin_name,
-            "resource": resource,
-            "action": action,
-            "effect": effect.value,
-        }
-        if not cache_hit or self._audit_cache_hits:
-            self._audit_log.append(entry)
+        record = not cache_hit or self._audit_cache_hits
+        emit = bool(emit_event and self._events)
+        if record or emit:
+            # L'entrée n'est construite que si quelqu'un la lit. Avec
+            # `audit_cache_hits=False`, un succès de cache ne journalise rien :
+            # elle était pourtant construite puis jetée à chaque vérification.
+            entry = {
+                "plugin": plugin_name,
+                "resource": resource,
+                "action": action,
+                "effect": effect.value,
+            }
+            if record:
+                self._audit_log.append(entry)
 
         # Only log warning or emit events on miss or deny
         if effect == PolicyEffect.DENY:
@@ -166,7 +172,7 @@ class PermissionEngine:
                 action=action,
                 resource=resource,
             )
-        if emit_event and self._events:
+        if emit:
             self._events.emit_sync(f"permission.{effect.value}", entry)
 
     def audit_log(self, plugin_name: str | None = None, limit: int = 100) -> list[dict]:
