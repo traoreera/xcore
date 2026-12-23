@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import itertools
+import types
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -20,7 +23,8 @@ from opentelemetry import trace as otel_trace
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from xcore.configurations.sections import TenancyConfig
-from xcore.kernel.api.router import _key_digest, build_router
+from xcore.kernel.api import router as router_module
+from xcore.kernel.api.router import _ExpectedKey, build_router
 from xcore.kernel.observability.http_middleware import TraceContextMiddleware
 from xcore.kernel.tenancy.middleware import TenantMiddleware
 
@@ -69,6 +73,35 @@ class TestApiKeyCheck:
         assert _post(app, "test-secret").status_code == 200
         assert _post(app, "wrong").status_code == 401
 
+    def test_no_hashing_at_all_on_the_request_path(self, monkeypatch):
+        """
+        La clé reçue est comparée directement à la clé attendue : ni PBKDF2 ni
+        empreinte rapide. Le routeur ne voit plus de `hashlib`, et de `hmac`
+        que la comparaison à temps constant.
+        """
+
+        class _NoHashing:
+            def __getattr__(self, name):
+                raise AssertionError(f"hachage sur le chemin d'une requête : {name}")
+
+        monkeypatch.setattr(router_module, "hashlib", _NoHashing())
+        monkeypatch.setattr(
+            router_module,
+            "hmac",
+            types.SimpleNamespace(compare_digest=hmac.compare_digest),
+        )
+        app = _ipc_app(admin_key=b"admin-secret")
+        client = TestClient(app, raise_server_exceptions=False)
+
+        assert _post(app, "test-secret").status_code == 200
+        assert _post(app, "wrong").status_code == 401
+        assert (
+            client.post(
+                "/ipc/myplugin/reload", headers={"X-Plugin-Key": "wrong"}
+            ).status_code
+            == 401
+        )
+
     def test_valid_key_is_accepted(self):
         assert _post(_ipc_app(), "test-secret").status_code == 200
 
@@ -80,6 +113,7 @@ class TestApiKeyCheck:
             "test-secret ",  # bonne clé + un caractère
             "TEST-SECRET",
             "",
+            "test-secret" + "x" * 4096,  # plus longue que la largeur comparée
         ],
     )
     def test_any_other_key_is_refused(self, key):
@@ -102,20 +136,108 @@ class TestApiKeyCheck:
         assert with_call_key.status_code == 401
         assert with_admin_key.status_code != 401
 
-    def test_digest_has_a_fixed_length_whatever_the_key(self):
-        """Comparer deux empreintes de même longueur ne révèle pas celle de la clé."""
-        lengths = {len(_key_digest(k, SERVER)) for k in ("", "a", "x" * 4096, None)}
-        assert lengths == {32}
-
-    def test_digest_depends_on_the_server_key(self):
-        assert _key_digest("k", b"server-a") != _key_digest("k", b"server-b")
-
-    def test_str_and_bytes_keys_are_equivalent(self):
-        assert _key_digest("clé", "sel") == _key_digest("clé".encode(), b"sel")
-
     def test_missing_server_key_is_still_an_error(self):
         with pytest.raises(ValueError):
-            _key_digest("k", None)
+            build_router(_supervisor(), secret_key=SECRET, server_key=None)
+
+
+class TestExpectedKey:
+    """La comparaison directe : exacte, à largeur fixe, sans sortie anticipée."""
+
+    @pytest.mark.parametrize(
+        "key, candidate",
+        [
+            ("test-secret", "test-secret"),
+            (b"test-secret", "test-secret"),
+            ("test-secret", b"test-secret"),
+            ("clé", "clé".encode()),
+            (b"abc\0", b"abc\0"),  # une clé peut finir par un octet nul
+            ("k" * 256, "k" * 256),  # exactement la largeur comparée
+            ("k" * 2000, "k" * 2000),  # plus longue que la largeur comparée
+        ],
+    )
+    def test_the_key_itself_matches(self, key, candidate):
+        assert _ExpectedKey(key).matches(candidate) is True
+
+    @pytest.mark.parametrize(
+        "key, candidate",
+        [
+            ("test-secret", "test-secre"),  # préfixe
+            ("test-secret", "test-secret "),  # un caractère de plus
+            ("test-secret", "est-secret"),  # suffixe
+            ("test-secret", "TEST-SECRET"),
+            ("test-secret", ""),
+            ("test-secret", None),
+            ("test-secret", b"test-secret\0"),  # le complément n'est pas la clé
+            ("test-secret", b"\0test-secret"),
+            (b"abc\0", b"abc"),
+            (b"abc\0", b"abc\0\0"),
+            ("k" * 256, "k" * 257),  # la troncature n'est pas la clé
+            ("k" * 256, "k" * 255),
+            ("k" * 2000, "k" * 1999),
+            ("k" * 2000, "k" * 2001),
+            ("k" * 2000, "k" * 256),
+            ("", "x"),
+            (None, "x"),
+        ],
+    )
+    def test_anything_else_does_not_match(self, key, candidate):
+        assert _ExpectedKey(key).matches(candidate) is False
+
+    def test_matches_is_exactly_equality_exhaustively(self, monkeypatch):
+        """
+        Largeur ramenée à 3 octets pour que toutes les longueurs de 0 à 5 la
+        chevauchent, puis TOUTES les paires de chaînes sur {a, b, NUL} : la
+        comparaison rend vrai si, et seulement si, les deux clés sont égales.
+        Troncature et complément ne font donc accepter aucune autre clé.
+        """
+        monkeypatch.setattr(router_module, "_KEY_COMPARE_WIDTH", 3)
+        strings = [
+            bytes(t) for n in range(6) for t in itertools.product(b"ab\0", repeat=n)
+        ]
+        assert len(strings) == 364
+
+        wrong = [
+            (key, candidate)
+            for key in strings
+            for expected in [_ExpectedKey(key)]
+            for candidate in strings
+            if expected.matches(candidate) != (candidate == key)
+        ]
+
+        assert wrong == []
+
+    @pytest.mark.parametrize("key_length", [0, 11, 256, 2000])
+    def test_the_comparison_always_runs_on_the_same_width(
+        self, monkeypatch, key_length
+    ):
+        """
+        Quelle que soit la clé reçue — vide, courte, démesurée — une seule
+        comparaison, toujours sur autant d'octets : le temps ne dépend ni de la
+        clé reçue ni de la longueur de la clé attendue (tant que celle-ci tient
+        dans la largeur). Aucune sortie anticipée.
+        """
+        seen = []
+
+        def _spy(a, b):
+            seen.append((len(a), len(b)))
+            return hmac.compare_digest(a, b)
+
+        monkeypatch.setattr(
+            router_module, "hmac", types.SimpleNamespace(compare_digest=_spy)
+        )
+        expected = _ExpectedKey("k" * key_length)
+        candidates = ["", "k", "k" * 11, "k" * 256, "k" * 257, "k" * 2000, "k" * 9000]
+
+        for candidate in candidates:
+            expected.matches(candidate)
+
+        width = max(256, key_length)
+        assert seen == [(width, width)] * len(candidates)
+
+    def test_keys_of_ordinary_length_share_one_width(self):
+        """Deux clés de longueurs différentes sont comparées sur la même largeur."""
+        assert _ExpectedKey("a")._width == _ExpectedKey("a" * 200)._width == 256
 
 
 # ── Middlewares ASGI purs ───────────────────────────────────────────────────

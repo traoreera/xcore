@@ -53,7 +53,7 @@ def _hash_key(
 ) -> bytes:
     """
     Dérivation PBKDF2 d'une clé. N'est PLUS utilisée pour vérifier les requêtes
-    (voir `_key_digest`) ; conservée pour le code qui l'importe.
+    (voir `_ExpectedKey`) ; conservée pour le code qui l'importe.
     """
 
     if key is None:
@@ -76,29 +76,58 @@ def _hash_key(
     )
 
 
-def _key_digest(key: Optional[str | bytes], server_key: Optional[str | bytes]) -> bytes:
-    """
-    Empreinte HMAC-SHA256 d'une clé d'API, de longueur fixe, pour une
-    comparaison à temps constant.
+# Largeur fixe (octets) sur laquelle les clés d'API sont comparées : au-delà de
+# toute clé raisonnable (128 octets aléatoires en base64 font 172 caractères).
+# Une clé attendue plus longue élargit la comparaison à sa propre taille, donc
+# la justesse ne dépend jamais de cette constante.
+_KEY_COMPARE_WIDTH = 256
 
-    Pas de dérivation lente ici : PBKDF2 protège un secret FAIBLE dont seule
-    l'empreinte est stockée. La clé attendue, elle, est en clair dans la
-    configuration du serveur — la dériver à chaque requête ne protégeait rien et
-    coûtait ~15 ms de CPU synchrone dans la boucle d'événements (voir
-    `_check_key`).
-    """
+
+def _key_bytes(key: Optional[str | bytes]) -> bytes:
     if key is None:
-        key_bytes = b""
-    elif isinstance(key, bytes):
-        key_bytes = key
-    else:
-        key_bytes = key.encode("utf-8")
+        return b""
+    if isinstance(key, bytes):
+        return key
+    return key.encode("utf-8")
 
-    if server_key is None:
-        raise ValueError("server_key cannot be None")
-    if isinstance(server_key, str):
-        server_key = server_key.encode("utf-8")
-    return hmac.digest(server_key, key_bytes, "sha256")
+
+class _ExpectedKey:
+    """
+    Une clé d'API attendue, prête à être comparée à celle d'une requête.
+
+    La comparaison est directe, à temps constant et sur une largeur fixe :
+      - à temps constant (`hmac.compare_digest`) : le temps ne dépend pas du
+        nombre d'octets corrects ;
+      - sur une largeur fixe : la clé reçue est tronquée puis complétée à la
+        même taille que la clé attendue, donc ce sont toujours autant d'octets
+        qui sont comparés — le temps ne dépend pas non plus de la longueur de
+        la clé attendue. La longueur réelle est vérifiée à part.
+
+    Aucun hachage : la clé attendue est en clair dans la configuration du
+    serveur, il n'y a pas d'empreinte à protéger. La dériver par PBKDF2 à
+    chaque requête, comme avant, ne protégeait rien et coûtait ~15 ms de CPU
+    synchrone dans la boucle d'événements (voir `_check_key`).
+    """
+
+    __slots__ = ("_padded", "_length", "_width")
+
+    def __init__(self, key: Optional[str | bytes]) -> None:
+        raw = _key_bytes(key)
+        self._length = len(raw)
+        self._width = max(_KEY_COMPARE_WIDTH, len(raw))
+        self._padded = raw.ljust(self._width, b"\0")
+
+    def matches(self, candidate: Optional[str | bytes]) -> bool:
+        """True si, et seulement si, `candidate` est exactement la clé attendue."""
+        raw = _key_bytes(candidate)
+        width = self._width
+        # Pas de sortie anticipée, même pour une clé trop longue : c'est
+        # toujours `width` octets contre `width` octets.
+        same = hmac.compare_digest(raw[:width].ljust(width, b"\0"), self._padded)
+        # La troncature et le complément (octets nuls) font coïncider des clés
+        # différentes — la clé suivie d'octets nuls, par exemple : la longueur
+        # réelle tranche.
+        return same and len(raw) == self._length
 
 
 def build_router(
@@ -121,37 +150,35 @@ def build_router(
     reload/load/unload). Si absente, ces routes acceptent secret_key
     comme avant — la séparation est opt-in via app.admin_key.
 
-    server_key_iterations : sans effet, conservé pour la compatibilité de la
-    signature. La clé reçue n'est plus dérivée par PBKDF2 à chaque requête.
+    server_key, server_key_iterations : n'interviennent plus dans la
+    vérification de la clé d'API (ils servaient de sel et de nombre
+    d'itérations à la dérivation PBKDF2 faite à chaque requête). Conservés pour
+    la compatibilité de la signature ; `server_key` reste obligatoire.
     """
 
     tags = tags or []
 
-    # Empreintes des clés attendues, calculées une fois au démarrage.
-    # `server_key_iterations` n'est plus utilisé : voir `_key_digest`.
-    stored_hash = _key_digest(secret_key, server_key)
-    stored_admin_hash = (
-        _key_digest(admin_key, server_key) if admin_key is not None else None
-    )
+    if server_key is None:
+        raise ValueError("server_key cannot be None")
 
-    def _check_key(api_key: str | None, expected_hash: bytes) -> None:
+    # Clés attendues, préparées une fois au démarrage.
+    expected_key = _ExpectedKey(secret_key)
+    expected_admin_key = _ExpectedKey(admin_key) if admin_key is not None else None
+
+    def _check_key(api_key: str | None, expected: _ExpectedKey) -> None:
         if api_key is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="API key missing",
             )
 
-        # Une empreinte rapide, pas un PBKDF2 : avant, chaque requête — clé
-        # valide ou non — dérivait la clé reçue sur 100 000 itérations, soit
-        # ~15 ms de CPU synchrone. Un processus plafonnait vers 60 requêtes par
-        # seconde sur ces routes, toute la boucle d'événements (donc tous les
-        # plugins) était gelée pendant chaque dérivation, et une clé fausse
-        # coûtait autant qu'une bonne avant son 401.
-        incoming_hash = _key_digest(api_key, server_key)
-
-        # Comparaison à temps constant, sur deux empreintes de même longueur :
-        # ni le contenu ni la longueur de la clé attendue ne fuient par le temps.
-        if not hmac.compare_digest(incoming_hash, expected_hash):
+        # Avant, chaque requête — clé valide ou non — dérivait la clé reçue par
+        # PBKDF2 sur 100 000 itérations, soit ~15 ms de CPU synchrone. Un
+        # processus plafonnait vers 60 requêtes par seconde sur ces routes,
+        # toute la boucle d'événements (donc tous les plugins) était gelée
+        # pendant chaque dérivation, et une clé fausse coûtait autant qu'une
+        # bonne avant son 401.
+        if not expected.matches(api_key):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized",
@@ -160,14 +187,14 @@ def build_router(
     async def verify_api_key(
         api_key: str | None = Security(_api_key_header),
     ) -> None:
-        _check_key(api_key, stored_hash)
+        _check_key(api_key, expected_key)
 
     async def verify_admin_key(
         api_key: str | None = Security(_api_key_header),
     ) -> None:
         # Sans admin_key configurée, les routes admin gardent l'exigence
         # historique (secret_key) — rétrocompatibilité.
-        _check_key(api_key, stored_admin_hash or stored_hash)
+        _check_key(api_key, expected_admin_key or expected_key)
 
     router = APIRouter(
         prefix=f"{prefix}/ipc",

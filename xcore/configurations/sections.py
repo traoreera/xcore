@@ -92,6 +92,10 @@ class AppConfig:
     secret_key: bytes = b"change-me-in-production"
     plugin_prefix: str = "/plugin"
     plugin_tags: list[str] = field(default_factory=list)
+    # Sel et nombre d'itérations de l'ancienne dérivation PBKDF2 de la clé
+    # d'API : sans effet depuis qu'elle est comparée directement (voir
+    # kernel/api/router.py). `server_key` reste contrôlée au démarrage en
+    # production.
     server_key: bytes | str = b"change-me-in-production"
     server_key_iterations: int = 100_000
     # Clé dédiée aux routes IPC d'admin (enable/disable/reload/load/unload).
