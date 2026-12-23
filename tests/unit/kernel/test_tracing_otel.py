@@ -75,6 +75,50 @@ class TestTraceContextPropagation:
         ctx = extract_trace_context({})
         assert ctx is not None
 
+    def test_inject_without_any_context_skips_the_propagators(self, monkeypatch):
+        """
+        Appelé à chaque appel sandbox : sans span ni baggage il n'y a rien à
+        injecter, et traverser les propagateurs pour le constater coûtait
+        ~0,9 µs par appel.
+        """
+        from xcore.kernel.observability import tracing
+
+        calls = []
+        monkeypatch.setattr(tracing, "_otel_inject", calls.append)
+        carrier: dict[str, str] = {}
+
+        tracing.inject_trace_context(carrier)
+
+        assert carrier == {} and calls == []
+
+    def test_inject_with_an_active_span_goes_through_the_propagators(self, monkeypatch):
+        from xcore.kernel.observability import tracing
+
+        calls = []
+        monkeypatch.setattr(tracing, "_otel_inject", calls.append)
+        carrier: dict[str, str] = {}
+
+        with _make_otel_tracer("svc-a").span("parent"):
+            tracing.inject_trace_context(carrier)
+
+        assert calls == [carrier]
+
+    def test_inject_carries_baggage_even_without_a_span(self):
+        """Le raccourci teste le contexte entier, pas seulement le span."""
+        from opentelemetry import baggage
+        from opentelemetry import context as otel_context
+
+        from xcore.kernel.observability.tracing import inject_trace_context
+
+        token = otel_context.attach(baggage.set_baggage("tenant", "acme"))
+        try:
+            carrier: dict[str, str] = {}
+            inject_trace_context(carrier)
+        finally:
+            otel_context.detach(token)
+
+        assert carrier == {"baggage": "tenant=acme"}
+
 
 class TestWorkerTraceIdParsing:
     def test_none_carrier(self):

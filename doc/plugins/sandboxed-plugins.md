@@ -153,6 +153,10 @@ Sandboxed plugins are managed by the `SandboxProcessManager`.
     If your `handle` method takes longer than `resources.timeout_seconds`, the supervisor will kill the call and return an error.
     **Fix**: Optimize your code or increase the timeout in `plugin.yaml`.
 
+!!! warning "`serialization_error`: the result is not JSON"
+    Requests and responses cross the process boundary as JSON. A result holding a `set`, a `datetime`, a `Decimal`, `bytes` or any custom object cannot be sent: the caller receives `{"status": "error", "code": "serialization_error"}` at once, and the worker keeps running.
+    **Fix**: Return plain JSON types only (`dict`, `list`, `str`, numbers, booleans, `None`) — `sorted(my_set)`, `value.isoformat()`, `str(amount)`.
+
 !!! failure "DiskQuotaExceeded"
     The `data/` directory is monitored. If it exceeds `max_disk_mb`, further calls will be blocked.
     Its size is measured in the background, not on every call: an overrun is seen at most about one second late.
