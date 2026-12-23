@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 from ..api.context import PluginContext
 from ..api.contract import BasePlugin
 from ..observability import get_logger
-from ..observability.blocking import watch_blocking
+from ..observability.blocking import resume_watched, watch_blocking
 from .plugin_gc import PluginResourceTracker, _ScopedScheduler
 from .state_machine import PluginState, StateMachine
 
@@ -36,6 +36,7 @@ logger = get_logger("xcore.runtime.lifecycle")
 # Seuil (ms) au-delà duquel un pas synchrone d'un plugin Trusted — du code qui
 # tourne entre deux `await` — est signalé comme gelant le event loop (0 = off).
 _DEFAULT_LOOP_BLOCK_WARN_MS = 250
+_perf_counter = time.perf_counter
 # Au plus un avertissement de gel par plugin sur cette fenêtre (secondes).
 _LOOP_BLOCK_LOG_INTERVAL_S = 10.0
 
@@ -434,9 +435,85 @@ class LifecycleManager:
                 f"[{self.manifest.name}] plugin in state {self._sm.state}"
             )
 
+        aw = self._instance.handle(action, payload)
+        if type(aw) is not types.CoroutineType:
+            # Awaitable qui n'est pas une coroutine native (ou valeur non
+            # awaitable) : chemin général, inchangé.
+            return await self._call_awaitable(aw, action)
+
+        # ── Chemin rapide ─────────────────────────────────────────────────
+        # Le premier pas du handler est exécuté ICI, directement. S'il termine
+        # sans jamais se suspendre — réponse calculée, lecture d'un cache en
+        # mémoire… — l'appel est fini : ni minuteur, ni enveloppe de
+        # surveillance. Un délai ne peut de toute façon tomber qu'à une
+        # suspension (le minuteur ne passe que lorsque la boucle reprend la
+        # main) : pour un handler qui ne rend jamais la main, armer un minuteur
+        # puis l'annuler était du travail pur — mesuré à ~2,5 µs par appel sur
+        # 3,7, et chaque minuteur annulé restait dans la file de la boucle
+        # jusqu'à son prochain nettoyage.
+        timeout = self.manifest.resources.timeout_seconds
+        warn_ms = self._loop_block_warn_ms()
+        start = _perf_counter()
+        try:
+            try:
+                yielded = aw.send(None)
+            except StopIteration as stop:
+                # Terminé sans s'être suspendu : c'était son seul pas.
+                self._first_step_done(action, start, warn_ms)
+                result = stop.value
+                return (
+                    result
+                    if isinstance(result, dict)
+                    else {"status": "ok", "result": result}
+                )
+            except BaseException:
+                # Un pas bloquant qui finit en exception est signalé quand même.
+                self._first_step_done(action, start, warn_ms)
+                raise
+
+            # Le handler s'est suspendu : même traitement qu'avant à partir de
+            # là — surveillance de chaque pas, et délai dont l'échéance reste
+            # comptée depuis le DÉBUT de l'appel, premier pas compris.
+            first_step = self._first_step_done(action, start, warn_ms)
+            watched = resume_watched(
+                aw,
+                yielded,
+                warn_ms,
+                lambda seconds: self._on_loop_block(action, seconds),
+            )
+            if timeout > 0:
+                deadline = asyncio.get_running_loop().time() + timeout - first_step
+                async with asyncio.timeout_at(deadline):
+                    result = await watched
+            else:
+                result = await watched
+        except asyncio.TimeoutError:
+            return {
+                "status": "error",
+                "msg": f"Timeout après {timeout}s",
+                "code": "timeout",
+            }
+
+        return (
+            result if isinstance(result, dict) else {"status": "ok", "result": result}
+        )
+
+    def _first_step_done(self, action: str, start: float, warn_ms: float) -> float:
+        """Durée du premier pas du handler ; le signale s'il a gelé la boucle."""
+        elapsed = _perf_counter() - start
+        if warn_ms > 0 and elapsed * 1000 >= warn_ms:
+            # Une erreur de rapport ne doit jamais casser l'appel du plugin.
+            try:
+                self._on_loop_block(action, elapsed)
+            except Exception:
+                pass
+        return elapsed
+
+    async def _call_awaitable(self, aw, action: str) -> dict:
+        """Appel d'un `handle()` qui n'a pas rendu une coroutine native."""
         timeout = self.manifest.resources.timeout_seconds
         watched = watch_blocking(
-            self._instance.handle(action, payload),
+            aw,
             self._loop_block_warn_ms(),
             lambda seconds: self._on_loop_block(action, seconds),
         )
@@ -457,8 +534,6 @@ class LifecycleManager:
                 "msg": f"Timeout après {timeout}s",
                 "code": "timeout",
             }
-        except Exception:
-            raise
 
         return (
             result if isinstance(result, dict) else {"status": "ok", "result": result}
