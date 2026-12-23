@@ -12,11 +12,8 @@ from __future__ import annotations
 
 import random
 import time
-import uuid
 from collections import deque
-from contextlib import contextmanager
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Generator, Mapping, MutableMapping
+from typing import TYPE_CHECKING, Any, ContextManager, Mapping, MutableMapping
 
 from opentelemetry import trace as otel_trace
 from opentelemetry.propagate import extract as _otel_extract
@@ -55,7 +52,9 @@ def _max_local_spans(config: "TracingConfig | None") -> int:
     return max(value, 0)
 
 
-@dataclass
+_monotonic = time.monotonic
+
+
 class Span:
     """
     Span de tracing.
@@ -63,16 +62,74 @@ class Span:
     Enveloppe optionnellement un span OpenTelemetry réel (`_otel_span`) pour
     bénéficier de l'export SDK, sans changer l'API utilisée par les plugins
     et middlewares (`set_attribute`, `set_status`, `end`, `duration_ms`).
+
+    Un span est créé à CHAQUE appel de plugin, tracing activé ou non : c'est
+    pourquoi cette classe est écrite à la main plutôt qu'en dataclass.
+      - `__slots__` et un `__init__` direct, sans fabriques par défaut ;
+      - `trace_id` / `span_id` ne sont tirés qu'à la première lecture. Sans
+        OpenTelemetry ils ne servent qu'à `Tracer.export()`, que presque aucun
+        span ne voit jamais passer — les calculer d'avance coûtait deux tirages
+        et deux formatages par appel ;
+      - le span est son propre gestionnaire de contexte (`with tracer.span(…)`),
+        au lieu d'un générateur `@contextmanager` et de son enveloppe.
+    Constructeur, attributs et méthodes sont ceux de l'ancienne dataclass.
     """
 
-    name: str
-    trace_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    span_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
-    start_time: float = field(default_factory=time.monotonic)
-    end_time: float | None = None
-    attributes: dict[str, Any] = field(default_factory=dict)
-    status: str = "ok"
-    _otel_span: Any = field(default=None, repr=False, compare=False)
+    __slots__ = (
+        "name",
+        "_trace_id",
+        "_span_id",
+        "start_time",
+        "end_time",
+        "attributes",
+        "status",
+        "_otel_span",
+        "_sink",
+    )
+
+    def __init__(
+        self,
+        name: str,
+        trace_id: str | None = None,
+        span_id: str | None = None,
+        start_time: float | None = None,
+        end_time: float | None = None,
+        attributes: dict[str, Any] | None = None,
+        status: str = "ok",
+        _otel_span: Any = None,
+    ) -> None:
+        self.name = name
+        self._trace_id = trace_id
+        self._span_id = span_id
+        self.start_time = _monotonic() if start_time is None else start_time
+        self.end_time = end_time
+        self.attributes = {} if attributes is None else attributes
+        self.status = status
+        self._otel_span = _otel_span
+        # Historique local du Tracer qui a créé ce span (None hors `Tracer.span`).
+        self._sink: deque[Span] | None = None
+
+    @property
+    def trace_id(self) -> str:
+        value = self._trace_id
+        if value is None:
+            value = self._trace_id = _local_id(128)
+        return value
+
+    @trace_id.setter
+    def trace_id(self, value: str) -> None:
+        self._trace_id = value
+
+    @property
+    def span_id(self) -> str:
+        value = self._span_id
+        if value is None:
+            value = self._span_id = _local_id(64)
+        return value
+
+    @span_id.setter
+    def span_id(self, value: str) -> None:
+        self._span_id = value
 
     def set_attribute(self, key: str, value: Any) -> None:
         self.attributes[key] = value
@@ -90,13 +147,114 @@ class Span:
             )
 
     def end(self) -> None:
-        self.end_time = time.monotonic()
+        self.end_time = _monotonic()
 
     @property
     def duration_ms(self) -> float | None:
         if self.end_time is None:
             return None
         return (self.end_time - self.start_time) * 1000
+
+    # ── Gestionnaire de contexte (span local, sans OpenTelemetry) ────────────
+
+    def __enter__(self) -> "Span":
+        self.start_time = _monotonic()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        # Seule une `Exception` marque le span en erreur ; une annulation
+        # (`CancelledError`) le termine sans le marquer — comme avant.
+        if exc is not None and isinstance(exc, Exception):
+            self.set_status("error")
+            self.set_attribute("error.message", str(exc))
+        self.end_time = _monotonic()
+        sink = self._sink
+        if sink is not None:
+            sink.append(self)
+        return False
+
+    # ── Ce que la dataclass fournissait ──────────────────────────────────────
+
+    def _fields(self) -> tuple:
+        return (
+            self.name,
+            self.trace_id,
+            self.span_id,
+            self.start_time,
+            self.end_time,
+            self.attributes,
+            self.status,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return self._fields() == other._fields()  # type: ignore[attr-defined]
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        return (
+            f"Span(name={self.name!r}, trace_id={self.trace_id!r}, "
+            f"span_id={self.span_id!r}, start_time={self.start_time!r}, "
+            f"end_time={self.end_time!r}, attributes={self.attributes!r}, "
+            f"status={self.status!r})"
+        )
+
+
+class _OtelSpanScope:
+    """
+    Gestionnaire de contexte d'un span doublé d'un span OpenTelemetry réel.
+
+    Rien n'est démarré avant `__enter__` : créer le gestionnaire sans y entrer
+    ne doit pas ouvrir de span OTel ni le rendre courant.
+    """
+
+    __slots__ = ("_tracer", "_name", "_context", "_attrs", "_span", "_otel_cm")
+
+    def __init__(self, tracer: "Tracer", name: str, context: Any, attrs: dict) -> None:
+        self._tracer = tracer
+        self._name = name
+        self._context = context
+        self._attrs = attrs
+        self._span: Span | None = None
+        self._otel_cm: Any = None
+
+    def __enter__(self) -> Span:
+        kwargs: dict[str, Any] = {}
+        if self._context is not None:
+            kwargs["context"] = self._context
+        otel_cm = self._tracer._otel_tracer.start_as_current_span(self._name, **kwargs)
+        otel_span = otel_cm.__enter__()
+        for k, v in self._attrs.items():
+            try:
+                otel_span.set_attribute(k, v)
+            except Exception:
+                logger.debug("otel set_attribute failed", key=k)
+
+        ctx = otel_span.get_span_context()
+        span = Span(
+            self._name,
+            format(ctx.trace_id, "032x"),
+            format(ctx.span_id, "016x"),
+            attributes=self._attrs,
+            _otel_span=otel_span,
+        )
+        self._span = span
+        self._otel_cm = otel_cm
+        return span
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        span = self._span
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
+        if exc is not None and isinstance(exc, Exception):
+            span.set_status("error")
+            span.set_attribute("error.message", str(exc))
+            exc_info = (exc_type, exc, tb)
+        span.end()
+        self._tracer._spans.append(span)
+        self._otel_cm.__exit__(*exc_info)
+        return False
 
 
 def _local_id(bits: int) -> str:
@@ -189,54 +347,24 @@ class Tracer:
         except Exception:
             logger.debug("otel tracer provider shutdown failed", exc_info=True)
 
-    @contextmanager
     def span(
         self, name: str, *, context: Any = None, **attrs
-    ) -> Generator[Span, None, None]:
+    ) -> "ContextManager[Span]":
         """
-        Crée un span et le retourne.
+        Crée un span, à utiliser avec `with` : `with tracer.span("op") as span:`.
 
         `context` : contexte OTel parent explicite (ex. extrait d'un hop IPC
         ou d'un header HTTP via `extract_trace_context`). Sans lui, le span
         est enfant du contexte actif du process courant (comportement OTel
         standard — utile pour la corrélation intra-process automatique).
         """
-        otel_span = None
-        otel_cm = None
         if self._otel_tracer is not None:
-            kwargs: dict[str, Any] = {}
-            if context is not None:
-                kwargs["context"] = context
-            otel_cm = self._otel_tracer.start_as_current_span(name, **kwargs)
-            otel_span = otel_cm.__enter__()
-            for k, v in attrs.items():
-                try:
-                    otel_span.set_attribute(k, v)
-                except Exception:
-                    logger.debug("otel set_attribute failed", key=k)
-
-        ctx = otel_span.get_span_context() if otel_span is not None else None
-        s = Span(
-            name=name,
-            attributes=dict(attrs),
-            trace_id=format(ctx.trace_id, "032x") if ctx else _local_id(128),
-            span_id=format(ctx.span_id, "016x") if ctx else _local_id(64),
-        )
-        s._otel_span = otel_span
-
-        exc_info: tuple[Any, Any, Any] = (None, None, None)
-        try:
-            yield s
-        except Exception as e:
-            s.set_status("error")
-            s.set_attribute("error.message", str(e))
-            exc_info = (type(e), e, e.__traceback__)
-            raise
-        finally:
-            s.end()
-            self._spans.append(s)
-            if otel_cm is not None:
-                otel_cm.__exit__(*exc_info)
+            return _OtelSpanScope(self, name, context, attrs)
+        # Sans OpenTelemetry : le span est son propre gestionnaire de contexte,
+        # rangé dans l'historique local à la sortie du `with`.
+        span = Span(name, None, None, 0.0, None, attrs)
+        span._sink = self._spans
+        return span
 
     def export(self) -> list[dict]:
         """Export local spans (introspection/debug — pas le pipeline d'export OTel)."""
