@@ -34,7 +34,10 @@ class TestDiskWatcher:
             watcher.check("myplugin")
 
     def test_check_zero_quota_passes(self, tmp_path):
-        (tmp_path / "file.dat").write_bytes(b"x" * 999999999)
+        # 2 Mio suffisent : avec un quota de 0 la taille n'est jamais comparée.
+        # Le test écrivait 1 Go, que pytest garde pour ses trois dernières
+        # exécutions — 3 Go sur un /tmp en mémoire (tmpfs), jusqu'à le remplir.
+        (tmp_path / "file.dat").write_bytes(b"x" * (2 * 1024 * 1024))
         watcher = DiskWatcher(tmp_path, max_disk_mb=0)
         watcher.check("myplugin")  # should not raise — 0 means no limit
 
