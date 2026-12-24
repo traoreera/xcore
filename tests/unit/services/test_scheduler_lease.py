@@ -59,6 +59,48 @@ async def _lease(adapter, **kwargs) -> DatabaseLease:
     return lease
 
 
+async def _age(lease: DatabaseLease, job_id: str, seconds: float) -> None:
+    """Vieillit le bail de `seconds` : pour lui, l'horloge de la base a avancé d'autant.
+
+    Les tests n'attendent pas une expiration en temps réel. Avec un TTL de 50 ms,
+    « le bail tient encore » dépendait du temps écoulé entre deux instructions : un
+    commit lent sur le disque partagé d'un runner, et le bail expirait à raison
+    pendant que le test attendait un refus. Ici le TTL reste à 30 s, hors de portée
+    d'une machine lente, et c'est le bail qu'on déplace.
+    """
+    await lease._run(
+        f"UPDATE {lease.table} SET acquired_at = acquired_at - :seconds, "
+        "expires_at = expires_at - :seconds WHERE job_id = :job_id",
+        {"seconds": seconds, "job_id": job_id},
+    )
+
+
+async def _expired(lease: DatabaseLease, job_id: str) -> bool:
+    """Le bail est-il expiré, sur l'horloge de la base ?"""
+    row = (
+        await lease._run(
+            f"SELECT expires_at < {lease._now} FROM {lease.table} "
+            "WHERE job_id = :job_id",
+            {"job_id": job_id},
+        )
+    ).first()
+    return bool(row[0])
+
+
+class _Hurried:
+    """Le bail `lease`, vu du dispatcher avec un TTL court.
+
+    Le dispatcher prolonge un bail toutes les `ttl / 3` secondes : il lit ce TTL-ci,
+    donc il prolonge souvent, et chaque prolongation vaut le TTL réel du bail.
+    """
+
+    def __init__(self, lease: DatabaseLease, ttl: float) -> None:
+        self._lease, self.ttl = lease, ttl
+
+    def __getattr__(self, name: str):
+        return getattr(self._lease, name)
+
+
 class TestLeaseProtocol:
     async def test_first_wins_the_other_skips(self, workers):
         a, b = await _lease(workers[0]), await _lease(workers[1])
@@ -86,11 +128,11 @@ class TestLeaseProtocol:
         assert await b.acquire("j", "B") is False
 
     async def test_expired_lease_is_taken_over(self, workers):
-        a = await _lease(workers[0], ttl=0.05)
-        b = await _lease(workers[1])
+        a, b = await _lease(workers[0]), await _lease(workers[1])
         await a.acquire("j", "A")
+        await _age(b, "j", 20)  # 20 s sur un TTL de 30 : le bail tient encore
         assert await b.acquire("j", "B") is False
-        await asyncio.sleep(0.15)
+        await _age(b, "j", 11)  # 31 s : expiré
         assert await b.acquire("j", "B") is True
         # L'ancien propriétaire revient : il ne peut ni prolonger ni libérer.
         assert await a.renew("j", "A") is False
@@ -98,22 +140,23 @@ class TestLeaseProtocol:
         assert await a.holder("j") == "B"
 
     async def test_renew_keeps_a_long_job_from_being_robbed(self, workers):
-        a = await _lease(workers[0], ttl=0.2)
-        b = await _lease(workers[1])
+        a, b = await _lease(workers[0]), await _lease(workers[1])
         await a.acquire("j", "A")
-        for _ in range(4):
-            await asyncio.sleep(0.1)
+        for _ in range(4):  # 80 s en tout, près de trois TTL
+            await _age(a, "j", 20)
             assert await a.renew("j", "A") is True
         assert await b.acquire("j", "B") is False
 
     async def test_min_hold_survives_a_fast_job(self, workers):
         """Un job de 10 ms ne doit pas être rejoué par le processus en retard de 50 ms."""
-        a = await _lease(workers[0], min_hold=0.4)
-        b = await _lease(workers[1], min_hold=0.4)
+        a = await _lease(workers[0], min_hold=20)
+        b = await _lease(workers[1], min_hold=20)
         await a.acquire("j", "A")
         await a.release("j", "A")  # job déjà fini
         assert await b.acquire("j", "B") is False  # le second processus arrive
-        await asyncio.sleep(0.5)
+        # 21 s : la fenêtre de 20 s est passée, le TTL de 30 s ne l'est pas — seule
+        # l'échéance raccourcie par `release` rend le bail au suivant.
+        await _age(b, "j", 21)
         assert await b.acquire("j", "B") is True  # déclenchement suivant
 
     async def test_release_after_min_hold_deletes_the_row(self, workers):
@@ -237,17 +280,19 @@ class TestDispatchWithLease:
             await svc_mod._dispatch_job("j")
         assert await a.holder("j") is None
 
-    async def test_long_job_renews_its_lease(self, workers, monkeypatch):
-        a = await _lease(workers[0], ttl=0.15)
-        b = await _lease(workers[1])
+    async def test_long_job_renews_its_lease(self, workers):
+        a, b = await _lease(workers[0]), await _lease(workers[1])
         stolen = []
 
         async def job():
-            await asyncio.sleep(0.5)  # plus de trois TTL
+            await _age(b, "j", 31)  # le job dure plus d'un TTL : sans prolongation…
+            async with asyncio.timeout(10):  # …le bail resterait à prendre
+                while await _expired(b, "j"):
+                    await asyncio.sleep(0.005)
             stolen.append(await b.acquire("j", "B"))
 
         svc_mod._JOB_REGISTRY["j"] = job
-        svc_mod._DB_LEASE = a
+        svc_mod._DB_LEASE = _Hurried(a, ttl=0.03)  # prolongé toutes les 10 ms
         await svc_mod._dispatch_job("j")
         assert stolen == [False]
 
