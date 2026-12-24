@@ -89,7 +89,9 @@ MAX_STRAY_LINES = 64
 @dataclass
 class IPCResponse:
     success: bool
+    # Le résultat du plugin, sans les estampilles du canal (ipc_id, ipc_token).
     data: dict
+    # La ligne reçue telle quelle, estampilles comprises : interne au kernel.
     raw: str = ""
 
 
@@ -595,6 +597,12 @@ class IPCChannel:
             self._stray = 0
             del self._pending[ipc_id]
             if not future.done():
+                # Les deux estampilles ont servi à reconnaître la réponse : elles
+                # ne sortent pas du canal. Laissées dans le résultat, le jeton —
+                # le secret qui authentifie les réponses du worker — partait
+                # avec chaque résultat, jusqu'au client HTTP de la route d'appel.
+                data.pop("ipc_id", None)
+                data.pop("ipc_token", None)
                 future.set_result(
                     IPCResponse(
                         success=data.get("status") == "ok", data=data, raw=raw_str

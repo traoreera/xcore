@@ -197,6 +197,27 @@ async def ping_is_not_queued_behind_a_running_call():
         await long_call
 
 
+async def the_stamps_stay_inside_the_channel():
+    """
+    `ipc_id` et `ipc_token` servent à reconnaître la réponse ; ils ne font pas
+    partie du résultat. Laissés dedans, le jeton du canal partait avec chaque
+    résultat d'un plugin sandbox — jusqu'au client HTTP.
+    """
+    async with _direct(timeout=5) as (proc, channel):
+        call = _start(channel)
+        await _settle()
+        proc.answer(0, value="x", nested={"ipc_token": "donnée du plugin"})
+
+        response = await _within(call)
+
+        assert response.success is True
+        assert response.data == {
+            "status": "ok",
+            "value": "x",
+            "nested": {"ipc_token": "donnée du plugin"},
+        }
+
+
 async def request_ids_are_a_counter_per_channel():
     async with _direct(timeout=5, max_concurrency=4) as (proc, channel):
         calls = [_start(channel) for _ in range(4)]
@@ -825,6 +846,7 @@ SCENARIOS = [
     out_of_order_responses_reach_their_own_caller,
     default_is_strictly_serial,
     ping_is_not_queued_behind_a_running_call,
+    the_stamps_stay_inside_the_channel,
     request_ids_are_a_counter_per_channel,
     a_response_split_across_reads,
     two_responses_in_one_read,
@@ -916,6 +938,16 @@ def test_a_line_too_deep_to_parse_is_a_stray_line_in_pull_mode_too():
     channel._on_line(b"[" * depth + b"]" * depth + b"\n")
 
     assert channel._stray == 1
+
+
+async def test_the_stamps_stay_inside_the_channel_in_pull_mode_too():
+    channel = IPCChannel(MagicMock(returncode=None), timeout=5, token="T")
+    future = asyncio.get_running_loop().create_future()
+    channel._pending["1"] = future
+
+    channel._on_line(b'{"status": "ok", "n": 1, "ipc_id": "1", "ipc_token": "T"}\n')
+
+    assert future.result().data == {"status": "ok", "n": 1}
 
 
 @pytest.mark.parametrize(
@@ -1239,7 +1271,8 @@ async def test_a_real_worker_is_restarted_on_a_fresh_channel(tmp_path):
     try:
         first_channel, first_pid = mgr._channel, mgr._process.pid
         assert first_channel._transport is not None, "lecture directe en production"
-        assert (await mgr.call("echo", {"n": 1}))["payload"] == {"n": 1}
+        # Le résultat est celui du plugin, rien d'autre : ni ipc_id ni jeton.
+        assert await mgr.call("echo", {"n": 1}) == {"status": "ok", "payload": {"n": 1}}
 
         mgr._process.kill()
         await _until(
