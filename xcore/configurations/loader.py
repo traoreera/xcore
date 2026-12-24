@@ -70,6 +70,25 @@ def _section_of(tp: Any) -> tuple[str, type] | None:
     return None
 
 
+def _flag(value: Any, *, default: bool) -> bool:
+    """
+    Un interrupteur de configuration, y compris écrit en chaîne.
+
+    `fast_call_route: "${XCORE_FAST}"` ou un `"false"` entre guillemets arrivent
+    ici en chaîne : toute chaîne non vide étant « vraie », l'interrupteur restait
+    alors enclenché quoi qu'on y écrive.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    return default
+
+
 def unknown_config_keys(
     raw: Any, section: type = XcoreConfig, path: str = ""
 ) -> list[tuple[str, str]]:
@@ -273,6 +292,7 @@ class ConfigLoader:
             server_key=d.get("server_key", "change-me-in-production"),
             server_key_iterations=d.get("server_key_iterations", 100000),
             admin_key=d.get("admin_key"),
+            fast_call_route=_flag(d.get("fast_call_route", True), default=True),
             fastapi=fapi,
             server=srv,
         )

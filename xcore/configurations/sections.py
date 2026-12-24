@@ -101,6 +101,10 @@ class AppConfig:
     # Clé dédiée aux routes IPC d'admin (enable/disable/reload/load/unload).
     # None → ces routes acceptent secret_key (comportement historique).
     admin_key: bytes | str | None = None
+    # Chemin rapide de la route d'appel POST {prefix}/ipc/{plugin}/{action}.
+    # false force la route FastAPI d'origine : interrupteur de repli, sans effet
+    # sur le comportement (voir kernel/api/router.py, `_CallRoute`).
+    fast_call_route: bool = True
     fastapi: FastAPIConfig = field(default_factory=FastAPIConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
 
