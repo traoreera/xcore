@@ -456,6 +456,7 @@ class Xcore:
             health_checker=self.health,
             metrics_registry=self.metrics,
             tenancy_enabled=self._config.tenancy.enabled,
+            fast_call_route=self._config.app.fast_call_route,
             tags=(self._config.app.plugin_tags or []) + (tags or []),
         )
         app.include_router(system_router)

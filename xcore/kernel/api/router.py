@@ -7,14 +7,26 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from ..observability import MetricsRegistry, HealthChecker
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Security, status
+from fastapi.datastructures import DefaultPlaceholder
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
+from starlette.responses import Response
+from starlette.routing import Match
+
+try:  # FastAPI récent : télémétrie OpenTelemetry intégrée au gestionnaire de route
+    from fastapi.telemetry import get_telemetry_data as _fastapi_telemetry
+except ImportError:  # pragma: no cover - FastAPI sans ce module
+    _fastapi_telemetry = None
 
 
 class CallRequest(BaseModel):
@@ -36,12 +48,256 @@ class CallResponse(BaseModel):
     result: dict[str, Any]
 
 
+# Actions réservées : les routes d'administration POST /{plugin_name}/<nom>.
+# La route d'appel POST /{plugin_name}/{action} ne les prend pas pour elle
+# (`_CallRoute.matches`), ce qui permet de l'essayer EN TÊTE du routeur :
+# FastAPI essaie les routes d'un routeur inclus dans l'ordre, deux fois par
+# requête, et la route d'appel — de loin la plus fréquentée — était la sixième.
+RESERVED_ACTIONS = ("enable", "disable", "reload", "load")
+
+
+# Sérialise une `CallResponse` comme FastAPI le fait pour une route à
+# `response_model` : par pydantic, directement en octets JSON.
+_dump_call_response = TypeAdapter(CallResponse).dump_json
+
+
+def _is_plain_json(content_type: str | None) -> bool:
+    """
+    Vrai pour `application/json`, avec ou sans paramètres (`; charset=utf-8`).
+
+    FastAPI accepte d'autres écritures (`application/x+json`…) : elles ne sont
+    pas reconnues ici, et c'est la route d'origine qui les traite.
+    """
+    if content_type is None:
+        return False
+    if content_type == "application/json":
+        return True
+    return content_type.partition(";")[0].strip().lower() == "application/json"
+
+
+def _as_call_request(data: Any) -> "CallRequest | None":
+    """Le corps décodé d'une requête d'appel, ou None s'il n'est pas valide."""
+    try:
+        return CallRequest.model_validate(data)
+    except Exception:
+        return None
+
+
+async def _json_of(request: Request) -> Any:
+    """
+    Le corps JSON de la requête, ou `_NOT_JSON`.
+
+    Par `request.json()` et non une analyse à part : c'est l'objet que la
+    requête garde et que la route d'origine valide. Un backend
+    d'authentification qui le modifie (retirer un secret du corps avant qu'il
+    n'atteigne le plugin) doit modifier ce que le plugin reçoit.
+    """
+    try:
+        return await request.json()
+    except Exception:
+        return _NOT_JSON
+
+
+_NOT_JSON: Any = object()
+
+
+def _with_failed_body(request: Request, error: Exception) -> Request:
+    """
+    La même requête, dont la lecture du corps lève `error`.
+
+    Quand le flux du corps échoue (limite de taille posée par un middleware,
+    client parti…), la route d'origine doit recevoir CETTE erreur : c'est elle
+    qui décide de la réponse. Lui rendre la requête telle quelle lui ferait
+    relire un flux déjà entamé.
+    """
+
+    async def receive():
+        raise error
+
+    return Request(request.scope, receive)
+
+
+def _dependency_calls(dependant) -> list[Any]:
+    """Les fonctions de dépendance d'un `Dependant`, sous-dépendances comprises."""
+    calls: list[Any] = []
+    for sub in dependant.dependencies:
+        calls.append(sub.call)
+        calls.extend(_dependency_calls(sub))
+    return calls
+
+
+def _fast_call_provider(legacy, endpoint, expected_dependencies: list[Any]):
+    """
+    Dit si le chemin rapide peut remplacer `legacy`, le gestionnaire que FastAPI
+    a construit pour la route d'appel. Retourne `(True, fournisseur des
+    dependency_overrides)` ou `(False, None)`.
+
+    La question est posée au gestionnaire LUI-MÊME, en lisant ce qu'il a
+    capturé : lui seul connaît ce qui s'applique réellement à la route une fois
+    le routeur inclus dans une application. Trois choses doivent être vraies :
+
+      - il sert bien `endpoint`, la fonction de la route d'appel ;
+      - ses dépendances sont exactement celles que xcore déclare — une
+        application peut en ajouter (`include_router(dependencies=…)`,
+        `FastAPI(dependencies=…)`) et le chemin rapide les sauterait ;
+      - la réponse part dans la classe JSON par défaut, pas dans une classe
+        choisie par l'application (`default_response_class`).
+
+    Sinon, ou si un FastAPI futur ne se laisse plus lire ainsi, la réponse est
+    `False` : la route d'origine sert chaque requête, comme avant. Le doute
+    coûte de la vitesse, jamais une vérification.
+    """
+    try:
+        seen = inspect.getclosurevars(legacy).nonlocals
+        dependant = seen["dependant"]
+        response_class = seen["response_class"]
+        if (
+            dependant.call is endpoint
+            and _dependency_calls(dependant) == expected_dependencies
+            and isinstance(response_class, DefaultPlaceholder)
+            and response_class.value is JSONResponse
+        ):
+            return True, seen["dependency_overrides_provider"]
+    except Exception:
+        pass
+    return False, None
+
+
+def _call_route_class(
+    *,
+    supervisor,
+    expected_key: "_ExpectedKey",
+    endpoint,
+    expected_dependencies: list[Any],
+    tenant_and_principal,
+    call_response,
+) -> type[APIRoute]:
+    """
+    La classe de route de POST /{plugin_name}/{action} avec son chemin rapide.
+
+    Elle reçoit de `build_router` ce que la route d'origine utilise elle-même —
+    la clé attendue, l'endpoint, ses dépendances, la résolution du tenant et la
+    mise en forme du résultat : les deux chemins partagent ces fonctions.
+    """
+
+    class _CallRoute(APIRoute):
+        """
+        Chemin rapide de la route d'appel.
+
+        Pour cette route, la machinerie générique de FastAPI — résolution des
+        dépendances, validation du corps par champ, analyse du `Content-Type`
+        par `email.message`, revalidation de la réponse — coûtait 60 % d'une
+        requête, pour une forme connue d'avance : une clé dans un en-tête, un
+        corps JSON `{"payload": {…}}`, une `CallResponse` en sortie.
+
+        Le gestionnaire ci-dessous traite directement le cas nominal avec les
+        MÊMES fonctions (clé, modèle du corps, tenant et principal, mise en
+        forme, sérialiseur pydantic). Dès qu'une requête sort de ce cas — clé
+        absente, vide ou fausse, `Content-Type` inhabituel, corps illisible ou
+        invalide — elle est rendue au gestionnaire d'origine, qui produit
+        l'erreur : aucun message d'erreur n'est réécrit ici. Idem si
+        l'application a posé des `dependency_overrides`, si la télémétrie de
+        FastAPI suit la requête, si le routeur est servi hors d'une application
+        FastAPI, ou si la route n'est plus exactement celle déclarée (voir
+        `_fast_call_provider`).
+        """
+
+        def matches(self, scope):
+            match, child_scope = super().matches(scope)
+            if match is not Match.NONE:
+                # Cette route est essayée AVANT les routes d'administration :
+                # leurs chemins ne sont pas pour elle. Avec ou sans saut de
+                # ligne final, comme le `$` de leur motif.
+                action = child_scope["path_params"].get("action")
+                if (
+                    isinstance(action, str)
+                    and action.removesuffix("\n") in RESERVED_ACTIONS
+                ):
+                    return Match.NONE, {}
+            return match, child_scope
+
+        def get_route_handler(self):
+            legacy = super().get_route_handler()
+            usable, provider = _fast_call_provider(
+                legacy, endpoint, expected_dependencies
+            )
+            if not usable:
+                return legacy
+
+            async def fast(request: Request) -> Response:
+                if (
+                    (
+                        provider is not None
+                        and getattr(provider, "dependency_overrides", None)
+                    )
+                    or (
+                        _fastapi_telemetry is not None
+                        and _fastapi_telemetry() is not None
+                    )
+                    # Hors d'une application FastAPI, la route d'origine refuse
+                    # de servir : ce n'est pas au chemin rapide d'en décider.
+                    or not isinstance(
+                        request.scope.get("fastapi_middleware_astack"), AsyncExitStack
+                    )
+                ):
+                    return await legacy(request)
+
+                headers = request.headers
+                api_key = headers.get(_KEY_HEADER_NAME)
+                # `not api_key` et non `is None` : FastAPI tient un en-tête VIDE
+                # pour une clé absente, et une clé configurée vide lui serait
+                # sinon « égale ».
+                if (
+                    not api_key
+                    or not expected_key.matches(api_key)
+                    or not _is_plain_json(headers.get("content-type"))
+                ):
+                    return await legacy(request)
+
+                failure: Exception | None = None
+                try:
+                    await request.body()
+                except Exception as exc:
+                    failure = exc
+                if failure is not None:
+                    return await legacy(_with_failed_body(request, failure))
+                data = await _json_of(request)
+                body = None if data is _NOT_JSON else _as_call_request(data)
+                if body is None:
+                    # JSON illisible ou corps invalide : la route d'origine
+                    # relit le corps (gardé par la requête) et produit l'erreur.
+                    return await legacy(request)
+
+                params = request.path_params
+                plugin_name, action = params["plugin_name"], params["action"]
+                tenant_id, principal = await tenant_and_principal(request)
+                result = await supervisor.call(
+                    plugin_name,
+                    action,
+                    body.payload,
+                    tenant_id=tenant_id,
+                    principal=principal,
+                )
+                return Response(
+                    content=_dump_call_response(
+                        call_response(plugin_name, action, result), by_alias=True
+                    ),
+                    media_type="application/json",
+                )
+
+            return fast
+
+    return _CallRoute
+
+
 # =========================
 # Security
 # =========================
 
+_KEY_HEADER_NAME = "X-Plugin-Key"
+
 _api_key_header = APIKeyHeader(
-    name="X-Plugin-Key",
+    name=_KEY_HEADER_NAME,
     auto_error=False,
 )
 
@@ -141,6 +397,7 @@ def build_router(
     metrics_registry: MetricsRegistry | None = None,
     health_checker: HealthChecker | None = None,
     tenancy_enabled: bool = False,
+    fast_call_route: bool = True,
     **kwargs,
 ) -> APIRouter:
     """
@@ -154,7 +411,13 @@ def build_router(
     vérification de la clé d'API (ils servaient de sel et de nombre
     d'itérations à la dérivation PBKDF2 faite à chaque requête). Conservés pour
     la compatibilité de la signature ; `server_key` reste obligatoire.
+
+    fast_call_route : `False` force la route FastAPI d'origine pour
+    POST /{plugin}/{action} (voir `_CallRoute` plus bas). Interrupteur de repli,
+    sans effet sur le comportement.
     """
+    from ..tenancy.services import _validate_tenant
+    from .auth import principal_tenant, resolve_principal_from_request
 
     tags = tags or []
 
@@ -206,11 +469,108 @@ def build_router(
     # Routes
     # =========================
     #
-    # NB : ces routes spécifiques (registry/enable/disable/reload/load) doivent être
-    # déclarées AVANT le catch-all POST /{plugin_name}/{action} ci-dessous —
-    # Starlette matche dans l'ordre de déclaration, et un POST sur
-    # "/{plugin_name}/enable" correspondrait sinon toujours à call_plugin()
-    # en premier (action="enable"), qui échoue faute de corps CallRequest.
+    # ── Appel d'une action : POST /{plugin_name}/{action} ───────────────────
+    #
+    # Ces deux aides portent toute la logique de la route. Elles sont appelées
+    # par la route FastAPI ET par son chemin rapide : toute règle qui change
+    # doit changer ici, jamais dans un seul des deux.
+
+    async def _tenant_and_principal(request: Request) -> tuple[Any, Any]:
+        """Tenant et principal au nom desquels l'action est appelée."""
+        state = request.state
+        authenticated = getattr(state, "tenant_authenticated", False)
+        if tenancy_enabled or authenticated:
+            if not authenticated:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Authentification tenant requise.",
+                )
+            return state.tenant_id, state.principal
+
+        tenant_id = getattr(state, "tenant_id", "default")
+        principal = await resolve_principal_from_request(request)
+        bound_tenant = principal_tenant(principal)
+        if bound_tenant is not None:
+            try:
+                _validate_tenant(bound_tenant)
+            except ValueError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Tenant déclaré par le principal invalide.",
+                ) from None
+            tenant_id = bound_tenant
+        return tenant_id, principal
+
+    def _call_response(plugin_name: str, action: str, result: Any) -> CallResponse:
+        """Le résultat du supervisor, vérifié et mis en forme."""
+        if not result:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Invalid supervisor response",
+            )
+
+        if result.get("status") == "error" and result.get("code") == "not_found":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=result.get("msg", "Plugin not found"),
+            )
+
+        return CallResponse(
+            status=result.get("status", "ok"),
+            plugin=plugin_name,
+            action=action,
+            result=result,
+        )
+
+    async def call_plugin(
+        plugin_name: str,
+        action: str,
+        body: CallRequest,
+        request: Request,
+    ) -> CallResponse:
+        tenant_id, principal = await _tenant_and_principal(request)
+        result = await supervisor.call(
+            plugin_name,
+            action,
+            body.payload,
+            tenant_id=tenant_id,
+            principal=principal,
+        )
+        return _call_response(plugin_name, action, result)
+
+    _CallRoute = _call_route_class(
+        supervisor=supervisor,
+        expected_key=expected_key,
+        endpoint=call_plugin,
+        expected_dependencies=[verify_api_key, _api_key_header],
+        tenant_and_principal=_tenant_and_principal,
+        call_response=_call_response,
+    )
+
+    call_route: dict[str, Any] = {
+        "methods": ["POST"],
+        "response_model": CallResponse,
+        "dependencies": [Depends(verify_api_key)],
+    }
+
+    # Le chemin rapide ne vaut que pour le routeur tel que xcore le construit.
+    # Avec une classe de route fournie par l'appelant (`route_class=`), ou
+    # l'interrupteur coupé, la route d'appel est déclarée plus bas, à sa place et
+    # sous sa forme historiques : le routeur est alors exactement celui d'avant.
+    fast_route = fast_call_route and router.route_class is APIRoute
+    if fast_route:
+        # Déclarée la PREMIÈRE : FastAPI essaie les routes d'un routeur inclus
+        # dans l'ordre, deux fois par requête, et celle-ci — de loin la plus
+        # fréquentée — était la sixième. `_CallRoute.matches` lui fait laisser
+        # aux routes d'administration les chemins de `RESERVED_ACTIONS` : toute
+        # nouvelle route POST "/{plugin_name}/<nom>" doit y ajouter son nom
+        # (gardé par test_http_call_route.py).
+        router.add_api_route(
+            "/{plugin_name}/{action}",
+            call_plugin,
+            route_class_override=_CallRoute,
+            **call_route,
+        )
 
     @router.get("/registry", dependencies=[Depends(verify_api_key)])
     async def plugins_registry() -> dict[str, Any]:
@@ -244,68 +604,11 @@ def build_router(
         await supervisor.load(plugin_name)
         return {"status": "ok", "msg": f"Plugin '{plugin_name}' loaded"}
 
-    @router.post(
-        "/{plugin_name}/{action}",
-        response_model=CallResponse,
-        dependencies=[Depends(verify_api_key)],
-    )
-    async def call_plugin(
-        plugin_name: str,
-        action: str,
-        body: CallRequest,
-        request: Request,
-    ) -> CallResponse:
-        from ..tenancy.services import _validate_tenant
-        from .auth import principal_tenant, resolve_principal_from_request
-
-        if tenancy_enabled or getattr(request.state, "tenant_authenticated", False):
-            if not getattr(request.state, "tenant_authenticated", False):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Authentification tenant requise.",
-                )
-            tenant_id = request.state.tenant_id
-            principal = request.state.principal
-        else:
-            tenant_id = getattr(request.state, "tenant_id", "default")
-            principal = await resolve_principal_from_request(request)
-            bound_tenant = principal_tenant(principal)
-            if bound_tenant is not None:
-                try:
-                    _validate_tenant(bound_tenant)
-                except ValueError:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="Tenant déclaré par le principal invalide.",
-                    ) from None
-                tenant_id = bound_tenant
-
-        result = await supervisor.call(
-            plugin_name,
-            action,
-            body.payload,
-            tenant_id=tenant_id,
-            principal=principal,
-        )
-
-        if not result:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Invalid supervisor response",
-            )
-
-        if result.get("status") == "error" and result.get("code") == "not_found":
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=result.get("msg", "Plugin not found"),
-            )
-
-        return CallResponse(
-            status=result.get("status", "ok"),
-            plugin=plugin_name,
-            action=action,
-            result=result,
-        )
+    # NB : sans le chemin rapide, la route d'appel reste ici, APRÈS les routes
+    # spécifiques ci-dessus — Starlette choisit dans l'ordre de déclaration, et
+    # un POST sur "/{plugin_name}/enable" lui reviendrait sinon (action="enable").
+    if not fast_route:
+        router.add_api_route("/{plugin_name}/{action}", call_plugin, **call_route)
 
     @router.get("/status", dependencies=[Depends(verify_api_key)])
     async def plugins_status() -> dict[str, Any]:

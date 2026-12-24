@@ -14,6 +14,10 @@ app:
   # Clé dédiée aux routes IPC d'admin (enable/disable/reload/load/unload).
   # Décommenter pour séparer le god-mode du secret_key standard.
   # admin_key: "${IPC_ADMIN_KEY}"
+  # Chemin rapide de la route d'appel POST {prefix}/ipc/{plugin}/{action}.
+  # false force la route FastAPI d'origine : interrupteur de repli, sans effet
+  # sur le comportement.
+  # fast_call_route: true
   plugin_tags:
     - "test"
 
