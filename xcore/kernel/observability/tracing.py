@@ -114,7 +114,12 @@ class Span:
     def trace_id(self) -> str:
         value = self._trace_id
         if value is None:
-            value = self._trace_id = _local_id(128)
+            otel = self._otel_span
+            value = self._trace_id = (
+                _local_id(128)
+                if otel is None
+                else format(otel.get_span_context().trace_id, "032x")
+            )
         return value
 
     @trace_id.setter
@@ -125,7 +130,12 @@ class Span:
     def span_id(self) -> str:
         value = self._span_id
         if value is None:
-            value = self._span_id = _local_id(64)
+            otel = self._otel_span
+            value = self._span_id = (
+                _local_id(64)
+                if otel is None
+                else format(otel.get_span_context().span_id, "016x")
+            )
         return value
 
     @span_id.setter
@@ -209,9 +219,17 @@ class _OtelSpanScope:
 
     Rien n'est démarré avant `__enter__` : créer le gestionnaire sans y entrer
     ne doit pas ouvrir de span OTel ni le rendre courant.
+
+    Le span OTel est ouvert par `start_span` puis rendu courant à la main, au
+    lieu de `start_as_current_span` : même span, même contexte, même traitement
+    d'une exception (`use_span` du SDK, reproduit dans `__exit__`), sans le
+    gestionnaire de contexte à générateur que le SDK crée à chaque appel. Les
+    attributs connus à l'ouverture lui sont passés d'un coup — un
+    `set_attribute` par attribut prenait le verrou du span à chaque fois — et
+    les identifiants ne sont formatés que si quelqu'un les lit.
     """
 
-    __slots__ = ("_tracer", "_name", "_context", "_attrs", "_span", "_otel_cm")
+    __slots__ = ("_tracer", "_name", "_context", "_attrs", "_span", "_token")
 
     def __init__(self, tracer: "Tracer", name: str, context: Any, attrs: dict) -> None:
         self._tracer = tracer
@@ -219,42 +237,49 @@ class _OtelSpanScope:
         self._context = context
         self._attrs = attrs
         self._span: Span | None = None
-        self._otel_cm: Any = None
+        self._token: Any = None
 
     def __enter__(self) -> Span:
-        kwargs: dict[str, Any] = {}
-        if self._context is not None:
-            kwargs["context"] = self._context
-        otel_cm = self._tracer._otel_tracer.start_as_current_span(self._name, **kwargs)
-        otel_span = otel_cm.__enter__()
-        for k, v in self._attrs.items():
-            try:
-                otel_span.set_attribute(k, v)
-            except Exception:
-                logger.debug("otel set_attribute failed", key=k)
-
-        ctx = otel_span.get_span_context()
-        span = Span(
-            self._name,
-            format(ctx.trace_id, "032x"),
-            format(ctx.span_id, "016x"),
-            attributes=self._attrs,
-            _otel_span=otel_span,
-        )
+        start_span = self._tracer._otel_tracer.start_span
+        attrs = self._attrs
+        try:
+            otel_span = start_span(
+                self._name, context=self._context, attributes=attrs or None
+            )
+        except Exception:
+            # Un attribut que le SDK refuse ne doit pas empêcher le span.
+            otel_span = start_span(self._name, context=self._context)
+            for k, v in attrs.items():
+                try:
+                    otel_span.set_attribute(k, v)
+                except Exception:
+                    logger.debug("otel set_attribute failed", key=k)
+        # Comme `use_span` : le span devient courant DANS le contexte actif,
+        # même quand son parent a été donné explicitement.
+        self._token = _otel_context.attach(otel_trace.set_span_in_context(otel_span))
+        span = Span(self._name, attributes=attrs, _otel_span=otel_span)
         self._span = span
-        self._otel_cm = otel_cm
         return span
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         span = self._span
-        exc_info: tuple[Any, Any, Any] = (None, None, None)
-        if exc is not None and isinstance(exc, Exception):
+        otel_span = span._otel_span
+        failed = exc is not None and isinstance(exc, Exception)
+        if failed:
             span.set_status("error")
             span.set_attribute("error.message", str(exc))
-            exc_info = (exc_type, exc, tb)
         span.end()
         self._tracer._spans.append(span)
-        self._otel_cm.__exit__(*exc_info)
+        try:
+            _otel_context.detach(self._token)
+            if failed and otel_span.is_recording():
+                # Ce que fait `use_span` du SDK quand une exception le traverse.
+                otel_span.record_exception(exc)
+                otel_span.set_status(
+                    Status(StatusCode.ERROR, f"{type(exc).__name__}: {exc}")
+                )
+        finally:
+            otel_span.end()
         return False
 
 

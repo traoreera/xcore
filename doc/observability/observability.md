@@ -152,25 +152,39 @@ with tracer.span("downstream_step", context=ctx) as span:
 
 Call `tracer.shutdown()` (done automatically by `Xcore.shutdown()`) before process exit — otherwise spans still sitting in the `BatchSpanProcessor` buffer are dropped, never exported.
 
-### What each layer costs per call
+### What tracing costs per call
 
-Measured on a trivial trusted plugin (best of 7 rounds × 2000 calls, Python 3.14, 8 cores — see
-`scripts/profile_runtime.py`):
+Logging and metrics are cheap — a microsecond or two per call. **The OpenTelemetry span is the only
+significant cost on the call path**: the SDK creates, fills and queues one span per plugin call.
 
-| Layer | p50 | Delta |
+Cost of one kernel call relative to the same call without tracing (CPU time, `BatchSpanProcessor`
+with an exporter that sends nothing, five alternating runs per setting):
+
+| Tracing | Trusted plugin | Sandboxed plugin |
 |---|---|---|
-| none | 38.5 µs | — |
-| logging at DEBUG | 40.0 µs | +1.5 µs |
-| metrics (Prometheus) | 43.4 µs | +5 µs |
-| tracing, OTel SDK with a no-op exporter | 95.5 µs | **+57 µs (×2.5)** |
-| tracing, OTel console exporter | 181 µs | +143 µs |
+| off | ×1 | ×1 |
+| on, every span recorded (default) | ×4.6 | ×1.8 |
+| on, 10 % of traces sampled | ×2.7 | ×1.45 |
+| on, nothing sampled | ×2.2 | ×1.4 |
 
-Logging and metrics are cheap. **The OTel span is the only significant cost on the call path** — budget
-for it before enabling tracing on a hot service, and prefer sampling at the collector.
+A trusted call is a few microseconds to begin with, which is why the multiplier looks large; behind an
+HTTP request the same span is a few percent of the request.
 
-> **The console exporter is for development only.** It uses a synchronous `SimpleSpanProcessor`, so
-> every span is written out on the call path (+143 µs per call measured above). In production, set an
-> `endpoint`: the OTLP exporter batches. Not measured here: OTLP + `BatchSpanProcessor` under load.
+**Sample in the process on a hot service.** The SDK reads the standard OpenTelemetry variables, no
+xcore setting is needed:
+
+```bash
+OTEL_TRACES_SAMPLER=parentbased_traceidratio   # follow the caller's decision, else sample by ratio
+OTEL_TRACES_SAMPLER_ARG=0.1                    # keep 10 % of the traces started here
+```
+
+A span that is not sampled is neither recorded nor exported, but its context still travels with the
+call, so the services called downstream make the same decision. Sampling at the collector does not
+help here: by then the SDK has already paid for the span.
+
+> **The console exporter is for development only.** Without an `endpoint`, spans go through a
+> synchronous `SimpleSpanProcessor` and each one is printed on the call path — two orders of magnitude
+> slower than the call itself. In production, set an `endpoint`: the OTLP exporter batches.
 
 The in-memory history behind `tracer.export()` is capped by `observability.tracing.max_local_spans`
 (default 1000, `0` to keep nothing). It is a debugging aid, not an export pipeline — it keeps the most
