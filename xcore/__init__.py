@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -337,7 +338,10 @@ class Xcore:
         gc.collect()
         gc.freeze()
         self._gc_frozen = True
-        self._logger.debug("gc baseline frozen", objects=gc.get_freeze_count())
+        # `get_freeze_count()` recompte tout le tas gelé (plusieurs millisecondes) :
+        # seulement si la ligne sera réellement écrite.
+        if self._logger.isEnabledFor(logging.DEBUG):
+            self._logger.debug("gc baseline frozen", objects=gc.get_freeze_count())
 
     def _mount_plugin_router(
         self, app, plugin_name: str, plugin_router, prefix: str, tags: list[str]

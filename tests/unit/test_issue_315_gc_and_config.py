@@ -171,6 +171,35 @@ class TestGcFreezeBaseline:
             await app.shutdown()
         assert gc.get_freeze_count() == 0
 
+    @pytest.mark.parametrize("level, counted", [("INFO", False), ("DEBUG", True)])
+    async def test_the_frozen_heap_is_only_counted_for_a_debug_line(
+        self, tmp_path, monkeypatch, level, counted
+    ):
+        """
+        `gc.get_freeze_count()` recompte tout le tas gelé — plusieurs millisecondes
+        à chaque boot — et ne servait qu'à une ligne de log DEBUG, évaluée même
+        quand elle n'était pas écrite.
+        """
+        import logging
+
+        import xcore as xcore_module
+        from xcore import Xcore
+
+        gc.unfreeze()
+        app = Xcore(config_path=self._config(tmp_path, True))
+        app._logger._log.setLevel(getattr(logging, level))
+        calls = []
+        real = gc.get_freeze_count
+        monkeypatch.setattr(
+            xcore_module.gc, "get_freeze_count", lambda: calls.append(1) or real()
+        )
+        try:
+            app._freeze_gc_baseline()
+            assert real() > 0, "le tas est gelé dans les deux cas"
+            assert bool(calls) is counted
+        finally:
+            gc.unfreeze()
+
     async def test_opt_out(self, tmp_path):
         from xcore import Xcore
 
