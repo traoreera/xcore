@@ -1,6 +1,6 @@
 # XCore V3 — Conception : cible, invariants et compatibilité
 
-> **État au 09/12/2026 — conception uniquement.** Aucun code V3 n'existe dans le dépôt : pas de crate Rust, pas de chaîne de compilation native, pas de transport cluster. La fenêtre de maintenance V2 court jusqu'au **31/12/2026** et l'implémentation de la Phase 1 est prévue après sa clôture. Rien dans ce document ne doit être lu comme une capacité livrée ou une garantie de production.
+> **État au 24/12/2026 — conception, plus l'enveloppe de référence.** Aucun code natif n'existe dans le dépôt : pas de crate Rust, pas de chaîne de compilation native, pas de transport cluster. Seule l'enveloppe du §3.3 a une implémentation Python de référence et un corpus commun, non branchés (voir ADR-005). La fenêtre de maintenance V2 court jusqu'au **31/12/2026** et l'implémentation de la Phase 1 est prévue après sa clôture. Rien dans ce document ne doit être lu comme une capacité livrée ou une garantie de production.
 
 **Documents V3 — il n'y en a que trois :**
 
@@ -179,7 +179,7 @@ class NativeRuntime(Protocol):
 
 ### 3.3 Enveloppe logique versionnée
 
-Avant tout transport distant, stabiliser une enveloppe requête/réponse commune aux implémentations Python et Rust :
+Avant tout transport distant, stabiliser une enveloppe requête/réponse commune aux implémentations Python et Rust. La version 1 a quatre genres de message : `request`, `response` (`payload`), `error` (`error.code`, `error.message`) et `cancel` (`request_id` seul). `source`, `trace_context`, `deadline_unix_ms` et `tenant_id` sont facultatifs. Une requête :
 
 ```json
 {
@@ -197,7 +197,7 @@ Avant tout transport distant, stabiliser une enveloppe requête/réponse commune
 
 Comportements attendus :
 
-- `protocol_version` est indépendant des versions XCore, plugin et runtime ; une version majeure inconnue est refusée explicitement, sans repli permissif. Les champs facultatifs inconnus sont ignorés ; un champ obligatoire absent ou inconnu est rejeté.
+- `protocol_version` est indépendant des versions XCore, plugin et runtime ; une version majeure inconnue est refusée explicitement, sans repli permissif. Un membre inconnu est ignoré ; un champ obligatoire absent est rejeté. L'enveloppe n'a pas de champ `flags` : ce qu'un destinataire doit comprendre ne s'ajoute que par une nouvelle `protocol_version`.
 - Les limites de taille et de profondeur sont appliquées **avant** toute allocation non bornée et couvertes par des tests.
 - Les erreurs utilisent un code stable — `invalid_argument`, `not_found`, `permission_denied`, `timeout`, `cancelled`, `overloaded`, `unavailable`, `internal` — et un message non sensible. Aucune panic Rust ni trace interne ne doit être exposée à un plugin.
 - Un appel ayant un effet de bord n'est pas réessayé automatiquement sans politique d'idempotence. Une annulation arrête l'attente locale ; elle ne garantit pas l'annulation d'un effet déjà exécuté.
@@ -205,7 +205,7 @@ Comportements attendus :
 
 Le même corpus de messages valides et invalides doit être exécuté dans les chemins Python et Rust : valeurs limites numériques, Unicode, champs optionnels/obligatoires, payload vide, taille et profondeur maximales, timeout, annulation, mapping d'erreurs.
 
-**Cette structure diverge de la spécification §15 (noms de champs, champ `flags`) et le format de `protocol_version` diverge de §33.** Les écarts, leurs valeurs numériques et le choix du codec filaire sont traités dans [`V3_DECISIONS.md` § Écarts assumés](V3_DECISIONS.md#écarts-assumés-vs-spécification-normative) et [ADR-005/006/025](V3_DECISIONS.md#registre-des-décisions).
+**La spécification §15 a été amendée sur cette structure le 24/12/2026** (écart E1 clos) : `kind`, `target`, `deadline_unix_ms`, pas de champ `flags` — un ajout qu'un destinataire doit comprendre passe par une nouvelle `protocol_version`. Les genres de message, les limites, les règles de JSON strict et le corpus sont arrêtés dans ADR-005 ; l'implémentation Python de référence est `xcore/kernel/protocol/envelope.py`. Le format de `protocol_version` diverge encore de §33 (écart E2). Les écarts et le choix du codec filaire sont traités dans [`V3_DECISIONS.md` § Écarts assumés](V3_DECISIONS.md#écarts-assumés-vs-spécification-normative) et [ADR-005/006/025](V3_DECISIONS.md#registre-des-décisions).
 
 ---
 

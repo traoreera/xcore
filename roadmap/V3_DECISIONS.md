@@ -1,6 +1,6 @@
 # XCore V3 — Décisions, phases et critères de sortie
 
-> **État au 09/12/2026 — conception uniquement.** Aucun code V3 n'existe dans le dépôt. Une décision notée « Arrêté » est une **exigence de conception, pas une preuve d'implémentation**. Les valeurs numériques de ce document sont des propositions à valider, sauf mention explicite du contraire.
+> **État au 24/12/2026 — conception, plus l'enveloppe de référence.** Aucun code natif n'existe dans le dépôt. Une seule pièce de V3 est écrite : l'enveloppe logique d'ADR-005 a son implémentation Python de référence (`xcore/kernel/protocol/envelope.py`) et son corpus commun (`tests/fixtures/envelope/`). Elle n'est **pas branchée** : aucun message ne circule encore sous cette forme, et le format du canal sandbox est inchangé. Une décision notée « Arrêté » est une **exigence de conception, pas une preuve d'implémentation**. Les valeurs numériques de ce document sont des propositions à valider, sauf mention explicite du contraire.
 
 Ce document est la **source unique** de tout ce qui a un statut dans V3 : décisions, écarts vs spécification, questions ouvertes, phases, critères de sortie, seuils de performance et outillage à mettre en place. La cible et le comportement attendu sont décrits dans [`V3_DESIGN.md`](V3_DESIGN.md) ; la spécification normative est [`V3_NATIVE_RUNTIME_SPEC.md`](V3_NATIVE_RUNTIME_SPEC.md).
 
@@ -8,7 +8,7 @@ Ce document est la **source unique** de tout ce qui a un statut dans V3 : décis
 
 | Statut | Signification |
 | :--- | :--- |
-| **Arrêté** | Choix fixé par la spécification (MUST / cible explicite). |
+| **Arrêté** | Choix fixé par la spécification (MUST / cible explicite), ou décision du projet consignée et datée dans son ADR. |
 | **Proposition** | Position recommandée par les notes de conception, non figée. |
 | **Ouvert** | Options à comparer et à trancher ; aucune valeur par défaut adoptée. |
 | **Reporté** | Hors du jalon courant, à réévaluer après la phase indiquée. |
@@ -21,11 +21,11 @@ Le [README de la roadmap](ROADMAP_PROGRESS.md) pose la règle : en cas de diverg
 
 | # | Spécification | Notes de conception | Statut |
 | :--- | :--- | :--- | :--- |
-| **E1** | §15 nomme les champs `message_type`, `destination` et inclut `flags` | L'enveloppe de [`V3_DESIGN.md` §3.3](V3_DESIGN.md#33-enveloppe-logique-versionnée) utilise `kind` et `target`, ajoute `deadline_unix_ms`, et ne reprend pas `flags` | **Ouvert** — voir ADR-005 |
+| **E1** | §15 nomme les champs `message_type`, `destination` et inclut `flags` | L'enveloppe de [`V3_DESIGN.md` §3.3](V3_DESIGN.md#33-enveloppe-logique-versionnée) utilise `kind` et `target`, ajoute `deadline_unix_ms`, et ne reprend pas `flags` | **Clos le 24/12/2026** — spécification §15 amendée, voir ADR-005 |
 | **E2** | §33 représente la version de protocole comme « protocol: 3.x » (majeur.mineur, visuellement lié à la version XCore) | `protocol_version: 1`, entier, explicitement indépendant des versions XCore/plugin/runtime | **Ouvert** — voir ADR-025 |
 | **E3** | La spécification ne mentionne nulle part les wheels, `manylinux` ou l'ABI stable | La matrice de packaging est une **addition des notes de conception**, hors spécification | **Assumé** — voir ADR-022 |
 
-E1 et E2 doivent être clos **avant la Phase 1A** (E1) et **avant la Phase 3** (E2), par alignement de l'enveloppe sur la spécification ou par amendement de la spécification. Tant qu'ils sont ouverts, ni l'enveloppe ni le format de version ne peuvent être présentés comme arrêtés.
+E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes de conception (ADR-005). E2 doit être clos **avant la Phase 3**, par alignement sur la spécification ou par amendement de la spécification. Tant qu'il est ouvert, le format de version ne peut pas être présenté comme arrêté — `protocol_version: 1` reste un entier provisoire.
 
 ---
 
@@ -37,7 +37,7 @@ E1 et E2 doivent être clos **avant la Phase 1A** (E1) et **avant la Phase 3** (
 | [002](#adr-002--rust-comme-plan-dexécution) | Rust comme plan d'exécution | Arrêté | — (spec) |
 | [003](#adr-003--façade-pyo3-étroite-et-fallback-python) | Façade PyO3 étroite et fallback Python | Arrêté | — (spec) |
 | [004](#adr-004--migration-incrémentale-en-sept-phases) | Migration incrémentale en sept phases | Arrêté | — (spec) |
-| [005](#adr-005--enveloppe-logique-versionnée) | Enveloppe logique versionnée | Proposition | Phase 1A |
+| [005](#adr-005--enveloppe-logique-versionnée) | Enveloppe logique versionnée | Arrêté (24/12/2026) | — (clos) |
 | [006](#adr-006--codec-et-transport-filaire) | Codec et transport filaire | Ouvert | Phase 3 |
 | [007](#adr-007--identité-et-authentification-des-nœuds) | Identité et authentification des nœuds | Ouvert | Phase 3 |
 | [008](#adr-008--protection-contre-le-rejeu) | Protection contre le rejeu | Ouvert | Phase 3 |
@@ -53,7 +53,7 @@ E1 et E2 doivent être clos **avant la Phase 1A** (E1) et **avant la Phase 3** (
 | [018](#adr-018--backpressure-et-files-bornées) | Backpressure et files bornées | Arrêté / Ouvert | Phase 6 |
 | [019](#adr-019--observabilité-et-cardinalité-tenant) | Observabilité et cardinalité tenant | Ouvert | Phase 7 |
 | [020](#adr-020--arrêt-gracieux-et-délais-de-drainage) | Arrêt gracieux et délais de drainage | Arrêté / Ouvert | Phase 3/7 |
-| [021](#adr-021--surface-de-configuration-et-activation-du-chemin-natif) | Surface de configuration et activation du chemin natif | Ouvert | Phase 1 |
+| [021](#adr-021--surface-de-configuration-et-activation-du-chemin-natif) | Surface de configuration et activation du chemin natif | Arrêté (24/12/2026) | — (clos ; clés de cluster : ADR-010/027) |
 | [022](#adr-022--matrice-de-packaging-des-wheels) | Matrice de packaging des wheels | Reporté | Phase 7 |
 | [023](#adr-023--seuils-de-promotion-performance) | Seuils de promotion performance | Proposition | Phase 2 |
 | [024](#adr-024--isolation-de-panne) | Isolation de panne | Arrêté | — (spec) |
@@ -88,14 +88,21 @@ E1 et E2 doivent être clos **avant la Phase 1A** (E1) et **avant la Phase 3** (
 ### ADR-005 — Enveloppe logique versionnée
 
 - **Contexte** : Python et Rust doivent échanger la même structure avant même qu'un codec filaire existe.
-- **Position (Proposition)** : champs `protocol_version`, `kind`, `request_id`, `source`, `target`, `deadline_unix_ms`, `tenant_id`, `trace_context`, `payload` ; **limite proposée de 512 KiB pour l'enveloppe sérialisée** (alignée sur la limite de réponse IPC sandbox existante) et **profondeur JSON bornée à 64** ; codes d'erreur stables. Ces limites doivent être couvertes par des tests et pourront devenir configurables après mesure. (spec §8, §15)
-- **Écart vs spec §15 (E1, à résoudre)** : quatre deltas, dont trois cosmétiques et un fonctionnel.
-  - `message_type` → `kind` (renommage).
-  - `destination` → `target` (renommage, aligné sur l'argument `target=` de `ctx.ipc.call`).
-  - Ajout de `deadline_unix_ms` : la spécification ne porte pas l'échéance dans le message alors que §8 et §21 en dépendent. **Ajout jugé nécessaire**, à répercuter dans la spécification.
-  - `flags` non repris : **décision ouverte**. Soit un usage concret est identifié (compression, priorité, marqueur d'idempotence…) et le champ est réintroduit avec sa sémantique, soit il est retiré de la spécification. Un champ sans sémantique définie ne doit pas entrer dans une enveloppe versionnée.
-- **À trancher avant** : Phase 1A, via le corpus commun de tests valides/invalides.
-- **Conséquences** : l'enveloppe n'est pas le protocole réseau ; le codec final reste ouvert (ADR-006) et son format de version aussi (ADR-025).
+- **Décision (Arrêté le 24/12/2026)** : champs `protocol_version`, `kind`, `request_id`, `source`, `target`, `deadline_unix_ms`, `tenant_id`, `trace_context`, `payload` — et `error` (`code`, `message`) pour un message d'erreur. L'écart E1 est résolu **par amendement de la spécification §15** (spec §8, §15) :
+  - `message_type` devient `kind`, `destination` devient `target` (aligné sur l'argument `target=` de `ctx.ipc.call`).
+  - `deadline_unix_ms` est ajouté : c'est le `timeout` de §8, porté comme échéance absolue. `0` ou absent : pas d'échéance.
+  - `flags` est retiré : aucun usage concret n'est identifié, et un champ sans sémantique définie n'entre pas dans une enveloppe versionnée. **Ce que ce retrait engage** : un membre inconnu est ignoré, donc tout ajout qu'un destinataire DOIT comprendre passe par une nouvelle `protocol_version`. Si un marqueur devient nécessaire (compression, priorité, idempotence — ADR-014), il entrera comme champ nommé, avec sa sémantique, dans une nouvelle version.
+- **Genres** : `request`, `response`, `error`, `cancel`. `event` viendra avec la Phase 5 (ADR-013), dans une nouvelle version. Un champ qui n'appartient pas au genre du message est ignoré.
+- **Limites retenues, couvertes par le corpus** : 512 KiB pour l'enveloppe sérialisée (alignée sur la limite d'un message du canal sandbox), 64 niveaux d'imbrication (l'enveloppe est le niveau 1), noms de 1 à 128 caractères sans caractère de contrôle, `request_id` de 1 à 64 caractères parmi `[A-Za-z0-9._:-]`, `deadline_unix_ms` ≤ 2^53 − 1. Elles pourront devenir configurables après mesure.
+- **JSON strict** — un message que deux analyseurs pourraient lire différemment est refusé :
+  - partout : UTF-8 invalide, `NaN`/`Infinity`, demi-couple d'échappement `\uD800`–`\uDFFF`, dépassement de taille ou de profondeur ;
+  - un nom de membre en double est refusé dans l'enveloppe et ses objets d'en-tête (`source`, `target`, `trace_context`, `error`) : un routeur et un destinataire ne doivent jamais y lire deux `tenant_id` différents ;
+  - dans `payload`, que le runtime n'interprète pas, la dernière occurrence d'un nom l'emporte et les nombres ne sont vérifiés que dans leur syntaxe. C'est ce qui permet à une implémentation de transporter `payload` sans le reconstruire.
+- **Référence et corpus** : `xcore/kernel/protocol/envelope.py` est l'implémentation Python de référence ; `tests/fixtures/envelope/corpus.json` — 283 cas de décodage (73 acceptés, 210 refusés), 24 d'encodage, 7 d'échéance au 24/12/2026 — est le corpus commun que le codec Rust devra reproduire cas pour cas (critère d'acceptation du MVP). **Une règle change dans le corpus d'abord.** Le format du corpus est décrit dans `tests/fixtures/envelope/README.md`.
+- **Coût mesuré du codec de référence** (24/12/2026, CPU sur un cœur, variantes alternées, machine de développement chargée : seuls les rapports comptent), face au format actuel d'un message du canal sandbox (`json.dumps` / décodage sans contrôle) : **×3 à l'encodage et ×5 au décodage** d'un petit message (≈ 300 octets), ×1,6 à 1 Kio, ×1,2 à ×1,4 pour une charge utile structurée de 16 Kio à 256 Kio. La rigueur se paie en Python : un appel par objet de l'en-tête pour les doublons, puis la validation champ par champ. Un prototype de chemin « forme canonique » (une expression régulière sur l'en-tête que le codec émet lui-même) ramène l'aller-retour d'un petit message de ×3,6 à ×2,1 ; il n'est pas dans le dépôt. **Conséquence** : brancher ce codec tel quel ralentirait le canal sandbox de la V2. Le branchement devra venir avec ce chemin canonique ou avec le codec natif, et ces rapports sont la référence que le codec Rust doit battre (ADR-023).
+- **Non spécifié en version 1** (hors corpus, à trancher si un cas réel se présente) : `-0` pour un entier de l'en-tête ; un nombre écrit sur plus de 1 000 caractères.
+- **À régler avant la Phase 3** : `deadline_unix_ms` est une date absolue. Elle est exacte en local, où les deux bouts lisent la même horloge ; entre nœuds elle suppose des horloges synchronisées. À trancher avec ADR-009 : mesurer l'écart d'horloge à la poignée de main et refuser au-delà d'une tolérance, ou porter un budget de temps restant, réancré à chaque saut.
+- **Conséquences** : l'enveloppe n'est pas le protocole réseau ; le codec final reste ouvert (ADR-006) et son format de version aussi (ADR-025, écart E2). Elle n'est **pas encore branchée** sur le canal sandbox : le brancher change le format du fil et son coût, c'est un incrément à part, mesuré avant/après.
 
 ### ADR-006 — Codec et transport filaire
 
@@ -195,12 +202,16 @@ E1 et E2 doivent être clos **avant la Phase 1A** (E1) et **avant la Phase 3** (
 ### ADR-021 — Surface de configuration et activation du chemin natif
 
 - **Contexte** : l'absence du module natif doit être un choix explicite de fallback, pas une erreur d'import. Au-delà de ce basculement, **aucune clé de configuration V3 n'est définie à ce jour** alors que la fédération statique (ADR-010) et le placement des plugins (ADR-027) en exigent.
-- **Décision (Ouvert)** — trois questions distinctes :
-  1. **Mécanisme de bascule** : configuration `integration.yaml`, variable d'environnement, détection d'import, ou combinaison avec ordre de priorité défini.
-  2. **Visibilité du chemin actif** : log au boot, métrique, entrée de health check — au moins un canal observable et assertable en test.
-  3. **Schéma des clés** : nommage et structure des sections (`runtime.native.*`, `cluster.id`, `cluster.nodes[]`, limites de files et de buffers).
+- **Décision (Arrêté le 24/12/2026)** :
+  1. **Mécanisme de bascule** : une seule clé, `runtime.native: auto | on | off` dans `integration.yaml`, défaut `auto`. Ordre de priorité : variable d'environnement `XCORE__RUNTIME__NATIVE` (le mécanisme de surcharge existant du loader), puis le YAML, puis le défaut.
+     - `auto` : chemin natif si l'extension s'importe, sinon chemin Python, sans erreur.
+     - `on` : chemin natif exigé. Son absence est une **erreur explicite au boot**, jamais un repli silencieux.
+     - `off` : chemin Python, même si l'extension est installée.
+     - Les booléens sont acceptés comme synonymes de `on` et `off` — YAML lit `on`/`off` non quotés comme des booléens. Toute autre valeur est une erreur de configuration, pas un retour au défaut.
+  2. **Visibilité du chemin actif** : une ligne de log au boot (chemin retenu et raison) **et** une entrée de health check. Deux canaux, tous deux assertables en test.
+  3. **Schéma des clés** : `runtime.native` est la seule clé V3 définie pour la Phase 1. Les clés de cluster (`cluster.id`, `cluster.nodes[]`) sont transférées à ADR-010 et ADR-027 (Phase 4), les limites de files et de buffers à ADR-018 (Phase 6).
+- **Pas encore dans le code** : la clé sera ajoutée avec l'extension native (Phase 1B), pas avant. Une clé de configuration sans capacité derrière elle laisserait croire que le chemin natif existe.
 - **Contrainte du dépôt** : tout champ ajouté à une dataclass de `xcore/configurations/sections.py` doit aussi être lu dans `loader.py`, sinon la clé YAML remonte en `unknown_config_keys`. Une clé V3 non câblée des deux côtés est un bug silencieux de configuration.
-- **À trancher avant** : Phase 1 — c'est un critère d'acceptation du MVP.
 
 ### ADR-022 — Matrice de packaging des wheels
 
@@ -258,10 +269,10 @@ E1 et E2 doivent être clos **avant la Phase 1A** (E1) et **avant la Phase 3** (
 
 | Phase | Questions à clore |
 | :--- | :--- |
-| **Phase 1 — Native Core** | ADR-005 + écart **E1** (enveloppe, `flags`, corpus), ADR-021 (configuration et activation du natif) |
+| **Phase 1 — Native Core** | Aucune : ADR-005 + écart **E1** et ADR-021 sont clos (24/12/2026) |
 | **Phase 2 — IPC local** | ADR-014 (idempotence locale), ADR-023 (seuils de promotion, critère mémoire) |
-| **Phase 3 — Transport** | ADR-006 (codec/transport), ADR-007 (identité), ADR-008 (rejeu), ADR-009 + ADR-025 + écart **E2** (version), ADR-012 (validation tenant), ADR-020 (connexions) |
-| **Phase 4 — Fédération** | ADR-010 (découverte), ADR-011 (sélection de nœud), ADR-026 (services noyau multi-nœuds), ADR-027 (placement des plugins) |
+| **Phase 3 — Transport** | ADR-006 (codec/transport), ADR-007 (identité), ADR-008 (rejeu), ADR-009 + ADR-025 + écart **E2** (version), ADR-012 (validation tenant), ADR-020 (connexions), horloge de l'échéance (ADR-005) |
+| **Phase 4 — Fédération** | ADR-010 (découverte), ADR-011 (sélection de nœud), ADR-026 (services noyau multi-nœuds), ADR-027 (placement des plugins), clés de configuration du cluster (ex-ADR-021) |
 | **Phase 5 — Événements** | ADR-012 (tenant sur événements), ADR-013 (rétention, ordre, redémarrage) |
 | **Phase 6 — Résilience** | ADR-014 à ADR-018 (idempotence, retry, circuit, failover, backpressure) |
 | **Phase 7 — Production** | ADR-019 (cardinalité), ADR-020 (drainage), ADR-022 (matrice wheels) |
@@ -312,7 +323,7 @@ Toute décision prise ici doit être répercutée dans [`V3_DESIGN.md`](V3_DESIG
 - Les versions Python 3.12, 3.13 et 3.14 gardent leur compatibilité ; le smoke test d'import de la wheel couvre au minimum Python 3.12 et un Python additionnel de la matrice avant toute publication.
 - Pour tout cas du corpus JSON supporté, Rust et Python produisent un résultat équivalent ; les cas invalides sont rejetés explicitement et les limites appliquées avant toute allocation non bornée.
 - Désactiver ou omettre l'extension sélectionne le fallback Python sans changement de l'API des plugins, et le chemin actif est observable (ADR-021).
-- Les écarts **E1** et les questions d'ADR-005/ADR-021 sont clos.
+- Les écarts **E1** et les questions d'ADR-005/ADR-021 sont clos. *(Fait le 24/12/2026.)*
 - **Aucun gain de performance n'est revendiqué par le seul fait que le crate compile.**
 
 **Séquence proposée**

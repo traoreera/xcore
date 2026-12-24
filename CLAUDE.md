@@ -54,6 +54,7 @@ xcore/
 │   ├── runtime/       # lifecycle.py, loader.py, supervisor.py, activator.py
 │   │                  # ephemeral_handler.py, warm_pool.py (pool d'instances préchauffées)
 │   ├── tenancy/       # middleware.py, services.py (TenantAwareDB/Cache/Scheduler)
+│   ├── protocol/      # envelope.py — enveloppe logique versionnée V3 (référence Python, non branchée)
 │   └── permissions/   # engine.py
 ├── services/
 │   ├── scheduler/     # service.py — APScheduler + lock distribué (Redis, ou lease.py en base)
@@ -262,4 +263,5 @@ Le cache `.venv` est clé sur `poetry.lock` — un changement de dépendances in
 - **Clés de config** — un champ ajouté à une dataclass de `sections.py` doit aussi être lu dans `loader.py` ; une clé YAML inconnue est signalée (`unknown_config_keys`).
 - **Services en base du noyau** (baux, versions de clés, outbox) — passer par `services/database/sqlexec.py` (une instruction par transaction, moteur sync ou async), jamais par les sessions des plugins. Dans la transaction d'un APPELANT (outbox.defer), pas d'`IntegrityError` : `ON CONFLICT DO NOTHING` / `INSERT IGNORE`.
 - **Chemin d'appel fusionné** — tant que la chaîne est celle d'origine, `supervisor.call` n'exécute pas les sept middlewares en chaîne mais `FusedCallPath` (`kernel/runtime/fused_call.py`), qui appelle leurs méthodes de décision (`refuse()`, `resolve()`, `policy()`, `open_span()`…) dans une seule coroutine. Modifier le `__call__` d'un middleware intégré sans passer par ces méthodes ne change QUE la chaîne générique : la logique doit vivre dans la méthode partagée. `tests/unit/kernel/test_fused_call_path.py` compare les deux chemins sur 1 500 scénarios aléatoires et doit rester vert. `plugins.fused_call_path: false` force la chaîne générique.
+- **Enveloppe V3** (`kernel/protocol/envelope.py`) — implémentation Python de RÉFÉRENCE de l'enveloppe d'ADR-005, **pas branchée** sur le canal sandbox (son format est inchangé). Module feuille : bibliothèque standard seule, gardé par `test_envelope.py`. `tests/fixtures/envelope/corpus.json` est le corpus commun Python/Rust : **une règle change dans le corpus d'abord**, puis dans le module (format dans le `README.md` voisin). Les chemins courts de `_members` ne font qu'ACCEPTER — au moindre doute ils rendent la main à `_members_exact`, qui fait foi ; profondeur et demi-couples se contrôlent sur les octets (`_scan`), pas sur l'objet analysé. Aucune clé `runtime.native` dans la configuration tant qu'aucune extension native n'existe (ADR-021).
 - **Tests d'intégration du reload** — utiliser un vrai `PluginRegistry` + `ServiceContainer` (+ `register_core_service` pour simuler « après boot »), pas des `MagicMock` : les mocks avaient masqué ces bugs.

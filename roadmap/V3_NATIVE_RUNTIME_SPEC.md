@@ -449,15 +449,20 @@ V3 should introduce a versioned native wire protocol.
 ```text
 XCore Message
 ├── protocol_version
-├── message_type
+├── kind
 ├── request_id
 ├── tenant_id
 ├── source
-├── destination
+├── target
+├── deadline_unix_ms
 ├── trace_context
-├── flags
 └── payload
 ```
+
+> **Amended 2026-12-24** (ADR-005, gap E1). `message_type` is named `kind` and
+> `destination` is named `target`. `deadline_unix_ms` carries the `timeout` of §8
+> as an absolute deadline. `flags` is removed: unknown members are ignored, and
+> any addition a receiver MUST understand requires a new `protocol_version`.
 
 The protocol MUST support:
 
