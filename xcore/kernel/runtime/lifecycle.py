@@ -247,9 +247,37 @@ class LifecycleManager:
 
     # ── Chargement ────────────────────────────────────────────
 
+    def _verify_code(self) -> None:
+        """
+        `strict_trusted` : vérifie la signature du plugin, à CHAQUE chargement de
+        son code — pas seulement à l'activation.
+
+        La signature n'était contrôlée qu'une fois, par l'activateur. Or le code
+        est relu sur disque plus tard : au `reload` d'un plugin trusted, et à
+        chaque instance qu'un plugin ephemeral démarre. Du code modifié après le
+        boot était donc exécuté sans contrôle, alors qu'un redémarrage l'aurait
+        refusé. Mêmes modes que les activateurs : trusted et ephemeral.
+
+        `is True` et non une simple valeur vraie : un contexte de test (mock)
+        ne doit pas activer le mode strict par accident.
+        """
+        config = getattr(self._ctx, "config", None)
+        if getattr(config, "strict_trusted", False) is not True:
+            return
+        mode = getattr(self.manifest.execution_mode, "value", None)
+        if mode not in ("trusted", "ephemeral"):
+            return
+        from ..security.signature import SignatureError, verify_plugin
+
+        try:
+            verify_plugin(self.manifest, config.secret_key)
+        except SignatureError as e:
+            raise LoadError(str(e)) from e
+
     async def load(self) -> None:
         self._sm.transition("load")
         try:
+            self._verify_code()
             await self._do_load()
             self.propagate_services(is_reload=False)
             self._sm.transition("ok")
@@ -605,6 +633,10 @@ class LifecycleManager:
     # ── Reload ────────────────────────────────────────────────
 
     async def reload(self) -> None:
+        # AVANT de toucher à l'instance en service : si le code sur disque n'est
+        # plus celui qui a été signé, le reload est refusé et l'instance déjà
+        # chargée — vérifiée, elle — continue de servir.
+        self._verify_code()
         self._sm.transition("reload")
         try:
             await self._invoke_hooks(["on_reload"])
