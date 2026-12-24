@@ -55,6 +55,7 @@ Configuration for the plugin supervisor and loader.
 | `gc_after_unload` | `bool` | `true` | Force one (debounced) GC pass after an unload/reload and report instances still referenced. |
 | `gc_freeze_baseline` | `bool` | `true` | `gc.freeze()` the framework heap just before plugins load, so that forced pass only walks what plugins allocated (17 ms → 0.02 ms pause on 87k objects). |
 | `check_dependencies` | `bool` | `true` | Warn (never block) when a loaded plugin imports packages it does not declare. |
+| `fused_call_path` | `bool` | `true` | Run the standard middleware chain inside one coroutine — same stages, same order, same decisions (about 0.43× the cost of a trusted call). `false` forces the generic chain; it is used anyway as soon as a middleware is added with `register_middleware()`. See [Middleware Pipeline](../advanced/middleware.md#the-fused-call-path). |
 
 #### `plugins.ephemeral`
 Global defaults for [Ephemeral plugins](../plugins/ephemeral-plugins.md). Applied to every ephemeral plugin that does not declare its own `ephemeral:` block in `plugin.yaml`.

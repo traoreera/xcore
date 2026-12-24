@@ -292,6 +292,7 @@ class ConfigLoader:
             gc_freeze_baseline=d.get("gc_freeze_baseline", True),
             check_dependencies=d.get("check_dependencies", True),
             loop_block_warn_ms=d.get("loop_block_warn_ms", 250),
+            fused_call_path=d.get("fused_call_path", True),
             snapshot=d.get(
                 "snapshot",
                 {

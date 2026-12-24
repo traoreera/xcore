@@ -33,6 +33,10 @@ class ResourceConfig:
     timeout_seconds: int = 10
     max_memory_mb: int = 128
     max_disk_mb: int = 50
+    # Handlers simultanés d'un plugin SANDBOXED. 1 = strictement série (défaut,
+    # comportement historique). Au-delà, `handle()` peut être réentrant : le
+    # plugin doit protéger son état partagé entre deux `await`.
+    max_concurrency: int = 1
     rate_limit: RateLimitConfig = field(default_factory=RateLimitConfig)
 
 
@@ -374,6 +378,7 @@ class PluginManifest:
                 timeout_seconds=res_raw.get("timeout_seconds", 10),
                 max_memory_mb=res_raw.get("max_memory_mb", 128),
                 max_disk_mb=res_raw.get("max_disk_mb", 50),
+                max_concurrency=res_raw.get("max_concurrency", 1),
                 rate_limit=RateLimitConfig(
                     calls=rl_raw.get("calls", 100),
                     period_seconds=rl_raw.get("period_seconds", 60),

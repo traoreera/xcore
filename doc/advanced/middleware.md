@@ -31,6 +31,22 @@ graph TD
 #### Compiled for Performance
 To minimize overhead during high-frequency calls, Xcore **compiles** the pipeline at boot time into a single chain of nested closures. This avoids the overhead of iterating over lists or repeatedly resolving function names during the request flow.
 
+#### The Fused Call Path
+As long as the pipeline is exactly the seven standard middlewares below, in their default order, Xcore does not walk the chain at all: it runs the same seven stages, in the same order, inside **one coroutine** (`FusedCallPath`). Each stage is still decided by its own middleware — the fused path only removes the plumbing between them (one coroutine frame and one `**kwargs` dict per stage), which cost more than the checks themselves.
+
+| Call to a trusted plugin | Generic chain | Fused path |
+|--------------------------|---------------|------------|
+| Handler that never suspends | 1× | about 0.43× |
+| Handler that suspends once | 1× | about 0.62× |
+
+The generic chain remains the reference and takes over automatically when:
+
+- a middleware is added with `register_middleware()`;
+- a standard middleware is replaced by a subclass or another factory;
+- `plugins.fused_call_path: false` is set in the configuration.
+
+Nothing observable differs between the two: a differential test runs 1,500 random scenarios through both and compares results, exceptions, what the plugin receives, tenant and principal context, metrics, spans, audit journals and log messages.
+
 ---
 
 ### Standard Middlewares
@@ -64,7 +80,7 @@ Enforces `@action(name, permissions=[...], permission_groups=[[...], ...])` agai
 - `permissions` (AND) → `principal`'s `roles`/`permissions` must cover all of them.
 - `permission_groups` (OR of AND) → `principal` must fully cover at least one of the declared groups — for alternative roles that each grant sufficient access on their own.
 - Both declared → both conditions apply. Either one unmet denies the call (`action_permission_denied`). No `principal` with a declared requirement is a denial (fail-closed).
-- Reads the requirements via `handler.get_action_permissions(action)` / `handler.get_action_permission_groups(action)` — virtual/legacy handlers that don't expose them (e.g. the `xcore` kernel handler) are simply treated as declaring none.
+- Reads the requirements via `handler.get_action_requirements(action)` when the handler type provides it (one lookup for both), otherwise via `handler.get_action_permissions(action)` / `handler.get_action_permission_groups(action)` — virtual/legacy handlers that expose none of them (e.g. the `xcore` kernel handler) are simply treated as declaring none.
 
 #### 6. Permissions (`PermissionMiddleware`)
 Evaluates the `resource` and `action` against the plugin's `PolicySet`.
@@ -95,6 +111,9 @@ class AuditMiddleware(Middleware):
 # Register dynamically after boot
 xcore.plugins.register_middleware(AuditMiddleware())
 ```
+
+!!! note "Custom middlewares use the generic chain"
+    Registering a middleware switches every plugin call from the fused path back to the generic chain, so that your middleware sits exactly where the chain puts it. The behaviour is identical; a call to a trusted plugin then costs about 2.3 times what it costs on the fused path.
 
 ---
 

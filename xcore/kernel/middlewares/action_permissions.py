@@ -41,17 +41,25 @@ class ActionPermissionMiddleware(Middleware):
     pas « ce plugin a-t-il le droit d'accéder à cette ressource ».
     """
 
-    async def __call__(
-        self, plugin_name, action, payload, next_call, handler, **kwargs
-    ):
-        get_required = getattr(handler, "get_action_permissions", None)
-        required: list[str] = get_required(action) if get_required else []
+    def refuse(self, plugin_name, action, handler, principal) -> dict | None:
+        """
+        Réponse de refus si `principal` ne couvre pas ce que l'action exige,
+        sinon None (dont le cas courant : l'action n'exige rien).
+        """
+        # Cherchée sur le TYPE : un handler qui sait rendre les deux exigences
+        # d'un coup (LifecycleManager) évite une seconde recherche de l'action.
+        get_requirements = getattr(type(handler), "get_action_requirements", None)
+        if get_requirements is not None:
+            required, groups = get_requirements(handler, action)
+        else:
+            get_required = getattr(handler, "get_action_permissions", None)
+            required = get_required(action) if get_required else []
 
-        get_groups = getattr(handler, "get_action_permission_groups", None)
-        groups: list[list[str]] = get_groups(action) if get_groups else []
+            get_groups = getattr(handler, "get_action_permission_groups", None)
+            groups = get_groups(action) if get_groups else []
 
         if required or groups:
-            principal = kwargs.get("principal") or {}
+            principal = principal or {}
             granted = set(principal.get("roles", [])) | set(
                 principal.get("permissions", [])
             )
@@ -89,4 +97,12 @@ class ActionPermissionMiddleware(Middleware):
                     ),
                 }
 
+        return None
+
+    async def __call__(
+        self, plugin_name, action, payload, next_call, handler, **kwargs
+    ):
+        refused = self.refuse(plugin_name, action, handler, kwargs.get("principal"))
+        if refused is not None:
+            return refused
         return await next_call(plugin_name, action, payload, handler, **kwargs)

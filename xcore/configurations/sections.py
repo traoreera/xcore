@@ -401,6 +401,11 @@ class PluginConfig:
     # (pyproject.toml, requirements.txt, `dependencies:` du manifeste) et AVERTIT des
     # manquantes — sans bloquer. Le contrôle bloquant est `xcore-plugin-check`, en CI.
     check_dependencies: bool = True
+    # Exécute la chaîne de middlewares intégrée dans une seule coroutine (mêmes
+    # étages, même ordre, mêmes décisions — voir kernel/runtime/fused_call.py).
+    # `false` force la chaîne générique, un middleware après l'autre ; elle sert
+    # de toute façon dès qu'un middleware est ajouté par `register_middleware`.
+    fused_call_path: bool = True
     snapshot: dict[str, Any] = field(
         default_factory=lambda: {
             "extensions": [".log", ".pyc", ".html"],

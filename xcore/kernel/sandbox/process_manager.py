@@ -66,6 +66,9 @@ class SandboxConfig:
     # infranchissable pour le plugin. Avant de l'atteindre le worker se recycle
     # tout seul (RECYCLE_EXIT_CODE) — relance qui ne compte pas comme un plantage.
     max_cpu_lifetime_seconds: int = 3600
+    # Âge maximal (secondes) de la mesure de `data/` utilisée pour le quota
+    # disque. Le dossier n'est plus parcouru à chaque appel : voir DiskWatcher.
+    disk_refresh_seconds: float = 1.0
     # Si le subprocess a tourné au moins aussi longtemps avant de planter, la
     # séquence de redémarrages repart de zéro : sans ça, un plugin qui plante une
     # fois par semaine finissait FAILED au 3e plantage en 3 semaines.
@@ -101,7 +104,12 @@ class SandboxProcessManager:
         data_dir = manifest.plugin_dir / "data"
         self._ctx = ctx
 
-        self._disk = DiskWatcher(data_dir, manifest.resources.max_disk_mb)
+        self._disk = DiskWatcher(
+            data_dir,
+            manifest.resources.max_disk_mb,
+            refresh_seconds=self.config.disk_refresh_seconds,
+        )
+        self._disk_refresh_task: asyncio.Task | None = None
 
     @property
     def state(self) -> ProcessState:
@@ -123,6 +131,11 @@ class SandboxProcessManager:
         self._state = ProcessState.STARTING
         await self._spawn()
         await self._ping_check()
+        if self._disk.has_quota:
+            # Première mesure avant d'accepter le moindre appel : un plugin déjà
+            # hors quota au démarrage est refusé dès son premier appel, comme
+            # avant la mise en cache.
+            await asyncio.to_thread(self._disk.refresh)
         self._state = ProcessState.RUNNING
         self._started_at = time.monotonic()
         self._restarts = 0
@@ -217,7 +230,9 @@ class SandboxProcessManager:
             # group='sandbox'
         )
         self._channel = IPCChannel(
-            self._process, timeout=self.manifest.resources.timeout_seconds
+            self._process,
+            timeout=self.manifest.resources.timeout_seconds,
+            max_concurrency=getattr(self.manifest.resources, "max_concurrency", 1),
         )
 
     async def _ping_check(self) -> None:
@@ -236,10 +251,16 @@ class SandboxProcessManager:
     async def call(self, action: str, payload: dict) -> dict:
         if not self.is_available:
             raise RuntimeError(f"Plugin {self.manifest.name} non disponible")
-        try:
-            self._disk.check(self.manifest.name)
-        except DiskQuotaExceeded as e:
-            return {"status": "error", "msg": str(e), "code": "disk_quota"}
+        if self._disk.has_quota:
+            # Jamais de parcours de `data/` sur le chemin d'appel : on compare la
+            # dernière mesure, et si elle est périmée on la rafraîchit en tâche de
+            # fond, dans un thread, sans faire attendre cet appel ni la boucle.
+            if self._disk.is_stale:
+                self._schedule_disk_refresh()
+            try:
+                self._disk.check_cached(self.manifest.name)
+            except DiskQuotaExceeded as e:
+                return {"status": "error", "msg": str(e), "code": "disk_quota"}
 
         try:
             resp = await self._channel.call(action, payload)
@@ -262,6 +283,21 @@ class SandboxProcessManager:
             # que de laisser un process inutilisable jusqu'au prochain health check.
             await self._handle_crash()
             raise
+
+    def _schedule_disk_refresh(self) -> None:
+        """Lance une mesure de `data/` en arrière-plan, une seule à la fois."""
+        task = self._disk_refresh_task
+        if task is not None and not task.done():
+            return
+        self._disk_refresh_task = asyncio.create_task(self._refresh_disk())
+
+    async def _refresh_disk(self) -> None:
+        try:
+            await asyncio.to_thread(self._disk.refresh)
+        except Exception as e:
+            logger.debug(
+                "disk usage refresh failed", plugin=self.manifest.name, error=str(e)
+            )
 
     async def _watch_loop(self) -> None:
         if not self._process:
@@ -427,7 +463,12 @@ class SandboxProcessManager:
 
     async def stop(self) -> None:
         self._state = ProcessState.STOPPED
-        for task in (self._watch_task, self._health_task, self._stderr_task):
+        for task in (
+            self._watch_task,
+            self._health_task,
+            self._stderr_task,
+            self._disk_refresh_task,
+        ):
             if task and not task.done():
                 task.cancel()
         if self._channel:

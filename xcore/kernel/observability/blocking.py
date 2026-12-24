@@ -20,7 +20,75 @@ from __future__ import annotations
 import contextlib
 import inspect
 import time
+import types
 from typing import Any, Awaitable, Callable
+
+
+def _report(
+    start: float, threshold_s: float, on_block: Callable[[float], None]
+) -> None:
+    """Signale le pas synchrone commencé à `start` s'il atteint le seuil."""
+    elapsed = time.perf_counter() - start
+    if threshold_s > 0 and elapsed >= threshold_s:
+        # Une erreur de rapport ne doit jamais casser l'appel du plugin.
+        with contextlib.suppress(Exception):
+            on_block(elapsed)
+
+
+@types.coroutine
+def _drive(
+    it: Any, yielded: Any, threshold_s: float, on_block: Callable[[float], None]
+):
+    """
+    Poursuit `it` — coroutine ou itérateur `__await__` — qui vient de CÉDER
+    `yielded`, en chronométrant chaque pas synchrone suivant.
+
+    C'est l'expansion de `yield from it` (PEP 380) prise après le premier pas :
+    ce que `it` cède est recédé tel quel à la tâche, ce que la tâche renvoie ou
+    lève (annulation comprise) est transmis à `it`.
+    """
+    perf = time.perf_counter
+    value: Any = None
+    exc: BaseException | None = None
+    while True:
+        try:
+            value = yield yielded
+        except GeneratorExit:
+            it.close()
+            raise
+        except BaseException as e:  # CancelledError (timeout/cancel) inclus
+            exc = e
+        start = perf()
+        try:
+            yielded = it.throw(exc) if exc is not None else it.send(value)
+        except StopIteration as stop:
+            _report(start, threshold_s, on_block)
+            return stop.value
+        except BaseException:
+            _report(start, threshold_s, on_block)
+            raise
+        _report(start, threshold_s, on_block)
+        exc, value = None, None
+
+
+def resume_watched(
+    it: Any,
+    yielded: Any,
+    threshold_ms: float,
+    on_block: Callable[[float], None],
+) -> Awaitable[Any]:
+    """
+    Awaitable qui poursuit `it`, dont l'appelant a déjà exécuté le premier pas
+    (`it.send(None)`) et obtenu `yielded`.
+
+    Sert au chemin rapide d'un appel de plugin : le premier pas est fait à la
+    main, et si le handler termine sans se suspendre il n'y a ni enveloppe ni
+    minuteur. Sinon l'appel continue ici, surveillé comme avec
+    `watch_blocking`. Un seuil ≤ 0 désactive le signalement, pas la poursuite.
+    """
+    return _drive(
+        it, yielded, threshold_ms / 1000.0 if threshold_ms > 0 else 0.0, on_block
+    )
 
 
 class _StepWatch:
@@ -47,27 +115,17 @@ class _StepWatch:
 
     def __await__(self):
         it = self._aw.__await__()
-        value: Any = None
-        exc: BaseException | None = None
-        while True:
-            start = time.perf_counter()
-            try:
-                yielded = it.throw(exc) if exc is not None else it.send(value)
-            except StopIteration as stop:
-                self._observe(start)
-                return stop.value
-            except BaseException:
-                self._observe(start)
-                raise
+        start = time.perf_counter()
+        try:
+            yielded = it.send(None)
+        except StopIteration as stop:
             self._observe(start)
-            exc, value = None, None
-            try:
-                value = yield yielded
-            except GeneratorExit:
-                it.close()
-                raise
-            except BaseException as e:  # CancelledError (timeout/cancel) inclus
-                exc = e
+            return stop.value
+        except BaseException:
+            self._observe(start)
+            raise
+        self._observe(start)
+        return (yield from _drive(it, yielded, self._threshold_s, self._on_block))
 
 
 def watch_blocking(

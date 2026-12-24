@@ -26,6 +26,7 @@ from xcore.kernel.sandbox.ipc import (
     IPCError,
     IPCMessageTooLarge,
 )
+from xcore.kernel.sandbox.isolation import DiskWatcher
 from xcore.kernel.sandbox.process_manager import ProcessState, SandboxProcessManager
 
 WORKER = Path(worker.__file__)
@@ -167,8 +168,8 @@ async def test_manager_returns_typed_error_and_does_not_recycle():
     mgr.manifest = MagicMock(name="manifest")
     mgr.manifest.name = "sbx"
     mgr._state = ProcessState.RUNNING
-    mgr._disk = MagicMock()
-    mgr._disk.check = MagicMock(return_value=None)
+    mgr._disk = DiskWatcher(Path("/nonexistent"), max_disk_mb=0)
+    mgr._disk_refresh_task = None
     mgr._channel = IPCChannel(_FakeProcess(), timeout=5)
 
     crashed = False

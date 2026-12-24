@@ -15,9 +15,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..context import KernelContext
 
+from ..api.auth import _current_principal
 from ..observability import get_logger
 from ..permissions.engine import PermissionEngine
 from ..sandbox.limits import RateLimiterRegistry
+from ..tenancy.services import _current_tenant_id
+from .fused_call import FusedCallPath
 from .loader import PluginLoader
 from .middlewares import (
     ActionPermissionMiddleware,
@@ -65,11 +68,14 @@ class PluginSupervisor:
 
         # Supervision des appels IPC — même pattern que PermissionEngine._audit_log :
         # un journal borné pour voir QUI a appelé QUOI, quand, avec quel résultat.
-        self._ipc_audit: deque[dict] = deque(maxlen=100_000)
+        self._ipc_audit: deque[tuple] = deque(maxlen=100_000)
         self._ipc_stats: dict[str, dict] = {}
 
         self._loader: PluginLoader | None = None
         self._pipeline: MiddlewarePipeline | None = None
+        # Chemin d'appel fusionné, construit au boot si la chaîne est celle
+        # d'origine (voir fused_call.py). None = chaîne générique.
+        self._fused: FusedCallPath | None = None
 
         self._middleware_registry = MiddlewareRegistry()
         self._setup_default_middlewares()
@@ -141,6 +147,8 @@ class PluginSupervisor:
             ),
             first=True,
         )
+        if getattr(self._config, "fused_call_path", True) is not False:
+            self._fused = FusedCallPath.build(self, self._pipeline)
 
         # ── 2. KernelHandler enregistré AVANT load_all ─────────
         from ..sandbox.limits import RateLimitConfig
@@ -303,17 +311,33 @@ class PluginSupervisor:
         handler = self._loader.get(plugin_name)
 
         t0 = time.monotonic()
-        result = await self._pipeline.execute(
-            plugin_name,
-            action,
-            payload,
-            handler=handler,
-            resource=resource,
-            caller=caller,
-            tenant_id=tenant_id,
-            token=token,
-            principal=principal,
-        )
+        pipeline = self._pipeline
+        fused = self._fused
+        if fused is not None and fused.matches(pipeline):
+            # La chaîne est celle d'origine : mêmes étages, une seule coroutine.
+            result = await fused.call(
+                plugin_name,
+                action,
+                payload,
+                handler,
+                resource,
+                caller,
+                tenant_id,
+                token,
+                principal,
+            )
+        else:
+            result = await pipeline.execute(
+                plugin_name,
+                action,
+                payload,
+                handler=handler,
+                resource=resource,
+                caller=caller,
+                tenant_id=tenant_id,
+                token=token,
+                principal=principal,
+            )
         duration_ms = (time.monotonic() - t0) * 1000
         self._audit_ipc_call(
             plugin_name, action, caller, tenant_id, result, duration_ms
@@ -330,45 +354,69 @@ class PluginSupervisor:
         duration_ms: float,
     ) -> None:
         """Journalise chaque appel IPC — qui a appelé quoi, quand, avec quel résultat."""
-        status = result.get("status", "ok") if isinstance(result, dict) else "ok"
-        code = result.get("code") if isinstance(result, dict) else None
-        entry = {
-            "plugin": plugin_name,
-            "action": action,
-            "caller": caller,
-            "tenant_id": tenant_id,
-            "status": status,
-            "code": code,
-            "duration_ms": round(duration_ms, 2),
-            "timestamp": time.time(),
-        }
-        self._ipc_audit.append(entry)
-
-        stats = self._ipc_stats.setdefault(
-            plugin_name, {"calls": 0, "errors": 0, "total_duration_ms": 0.0}
+        if isinstance(result, dict):
+            status = result.get("status", "ok")
+            code = result.get("code")
+        else:
+            status, code = "ok", None
+        # Un tuple, dans l'ordre de `_IPC_AUDIT_FIELDS` : l'entrée est écrite à
+        # chaque appel et presque jamais lue. `ipc_audit()` la remet en forme de
+        # dict à la lecture ; le journal (100 000 entrées) pèse trois fois moins.
+        self._ipc_audit.append(
+            (
+                plugin_name,
+                action,
+                caller,
+                tenant_id,
+                status,
+                code,
+                duration_ms,
+                time.time(),
+            )
         )
+
+        # `get` puis création : `setdefault(k, {...})` construisait le dict par
+        # défaut à CHAQUE appel, y compris quand l'entrée existait déjà.
+        stats = self._ipc_stats.get(plugin_name)
+        if stats is None:
+            stats = self._ipc_stats[plugin_name] = {
+                "calls": 0,
+                "errors": 0,
+                "total_duration_ms": 0.0,
+            }
         stats["calls"] += 1
         stats["total_duration_ms"] += duration_ms
         if status == "error":
             stats["errors"] += 1
 
-    async def _dispatch(
+    def _dispatch(
         self, plugin_name: str, action: str, payload: dict, handler, **kwargs
-    ) -> dict:
-        """Dernière étape du pipeline : exécution réelle."""
-        from ..api.auth import _current_principal
-        from ..tenancy.services import _current_tenant_id
+    ):
+        """
+        Dernière étape du pipeline : exécution réelle.
 
+        Fonction ordinaire qui rend la coroutine de `_dispatch_to` — pas de
+        cadre de coroutine intermédiaire, l'appelant l'attend de la même façon.
+        """
         if handler is None:
             handler = self._loader.get(plugin_name)
 
-        tenancy = (
-            self._ctx.config.tenancy if hasattr(self._ctx.config, "tenancy") else None
-        )
-        tenant_id: str = kwargs.get(
+        tenancy = getattr(self._ctx.config, "tenancy", None)
+        # `get(clé, défaut)` et non « None → défaut » : un tenant_id explicitement
+        # None (route publique sans jeton) doit rester None, jamais retomber sur
+        # le tenant par défaut.
+        tenant_id = kwargs.get(
             "tenant_id", getattr(tenancy, "default_tenant", "default")
         )
-        principal = kwargs.get("principal")
+        return self._dispatch_to(
+            handler, action, payload, tenant_id, kwargs.get("principal")
+        )
+
+    async def _dispatch_to(
+        self, handler, action: str, payload: dict, tenant_id, principal
+    ) -> dict:
+        """Appelle `handler` avec le principal et le tenant de l'appel en cours."""
+        tenancy = getattr(self._ctx.config, "tenancy", None)
 
         # Même pattern que le ContextVar tenant : posé une fois ici pour l'appel
         # en cours, lu par get_current_principal() dans le plugin — jamais de
@@ -404,6 +452,8 @@ class PluginSupervisor:
                 "Le pipeline n'est pas encore initialisé. Appelez boot() d'abord."
             )
         self._pipeline.add_middleware(middleware, first=first)
+        # La chaîne n'est plus celle d'origine : retour à la chaîne générique.
+        self._fused = None
         logger.info(
             "middleware registered dynamically",
             middleware=middleware.__class__.__name__,
@@ -522,10 +572,31 @@ class PluginSupervisor:
 
         it = reversed(self._ipc_audit)
         if plugin_name:
-            it = (e for e in it if e["plugin"] == plugin_name)
-        results = list(islice(it, limit))
-        results.reverse()
-        return results
+            it = (e for e in it if e[0] == plugin_name)
+        entries = list(islice(it, limit))
+        entries.reverse()
+        return [
+            {
+                "plugin": plugin,
+                "action": action,
+                "caller": caller,
+                "tenant_id": tenant_id,
+                "status": status,
+                "code": code,
+                "duration_ms": round(duration_ms, 2),
+                "timestamp": timestamp,
+            }
+            for (
+                plugin,
+                action,
+                caller,
+                tenant_id,
+                status,
+                code,
+                duration_ms,
+                timestamp,
+            ) in entries
+        ]
 
     def ipc_stats(self) -> dict:
         """Statistiques agrégées par plugin : appels, erreurs, latence moyenne."""
