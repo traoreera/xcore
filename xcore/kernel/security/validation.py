@@ -18,6 +18,7 @@ import ast
 import json
 import os
 import re
+from collections import deque
 from pathlib import Path
 
 from ...sdk.plugin_base import PluginDependency
@@ -417,8 +418,11 @@ class ASTScanner:
 
         src_dir = entry_path.parent
 
+        # Un seul parcours de src/ pour les modules locaux ET la liste des fichiers.
+        found = list(src_dir.rglob("*.py"))
+
         # Modules locaux détectés automatiquement depuis src/
-        local_modules = _collect_local_modules(src_dir)
+        local_modules = _collect_local_modules(src_dir, found)
 
         # Construction du scanner effectif avec tous les allowed cumulés
         extra_exact: set[str] = set(whitelist or [])
@@ -440,7 +444,7 @@ class ASTScanner:
         else:
             scanner = self if not extra_exact else ASTScanner(extra_allowed=extra_exact)
 
-        py_files = sorted(set(src_dir.rglob("*.py")) | {entry_path})
+        py_files = sorted(set(found) | {entry_path})
         if not py_files:
             result.add_warning(f"Aucun fichier .py trouvé dans {src_dir}")
             return result
@@ -453,18 +457,28 @@ class ASTScanner:
                     result.add_error(e)
                 for w in fr.warnings:
                     result.add_warning(w)
-        else:
+            # ── Vérification builtins/attributs (Python AST) ─────
+            # Le scanner C++ ne rapporte pas les erreurs de syntaxe : c'est cette phase, qui
+            # parse de toute façon, qui les dit (sans quoi un fichier illisible passait le scan).
             for py_file in py_files:
-                scanner._scan_imports_python(py_file, result, local_modules)
+                _check_builtins_and_attrs(
+                    py_file, result, scanner._forbidden, report_unparsable=True
+                )
+                result.scanned.append(str(py_file.relative_to(plugin_dir)))
+            return result
 
-        # ── Vérification builtins/attributs (Python AST) ─────
-        # Le scanner C++ ne rapporte pas les erreurs de syntaxe : dans ce cas c'est cette phase,
-        # qui parse de toute façon, qui les dit (sans quoi un fichier illisible passait le scan).
-        used_cpp = scanner._cpp is not None
-        for py_file in py_files:
-            _check_builtins_and_attrs(
-                py_file, result, scanner._forbidden, report_unparsable=used_cpp
-            )
+        # ── Repli Python : imports, builtins et attributs en UN passage ──
+        # Chaque fichier était lu, analysé (`ast.parse`) et parcouru deux fois : une fois
+        # pour les imports, une fois pour les builtins et attributs. Un seul passage relève
+        # les deux ; les constats sortent dans le même ordre qu'avant — imports de tous les
+        # fichiers d'abord, builtins et attributs ensuite.
+        late: list[list[str]] = [
+            scanner._scan_file_python(py_file, result, local_modules)
+            for py_file in py_files
+        ]
+        for py_file, errors in zip(py_files, late):
+            for error in errors:
+                result.add_error(error)
             result.scanned.append(str(py_file.relative_to(plugin_dir)))
 
         return result
@@ -480,6 +494,66 @@ class ASTScanner:
         return self._allowed_exact | {f"{p}.*" for p in self._allowed_prefixes}
 
     # ── Fallback Python ──────────────────────────────────────
+
+    def _scan_file_python(
+        self,
+        path: Path,
+        result: ScanResult,
+        local_modules: set[str],
+    ) -> list[str]:
+        """
+        Scanne un fichier en un passage : les constats d'import vont tout de suite dans
+        `result` ; les erreurs de builtins et d'attributs sont rendues à l'appelant, qui les
+        ajoute après les imports de tous les fichiers (ordre historique des deux phases).
+
+        Équivaut à `_scan_imports_python` suivi de `_check_builtins_and_attrs` sur le même
+        fichier — comparé à ces deux fonctions dans `test_scan_single_pass.py`.
+        """
+        try:
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError as e:
+            result.add_error(f"{path}: erreur de syntaxe : {e}")
+            return []
+        except Exception as e:
+            result.add_error(f"{path}: lecture impossible : {e}")
+            return []
+
+        late: list[str] = []
+        forbidden = self._forbidden
+        name_node, attribute_node = ast.Name, ast.Attribute
+        import_node, import_from_node = ast.Import, ast.ImportFrom
+        for node in _nodes(tree):
+            kind = node.__class__
+            if kind is name_node:
+                if node.id in FORBIDDEN_BUILTINS:
+                    late.append(
+                        f"{path}:{node.lineno}: built-in interdit : {node.id!r}"
+                    )
+                elif node.id in forbidden:
+                    late.append(f"{path}:{node.lineno}: accès interdit : {node.id!r}")
+            elif kind is attribute_node:
+                if node.attr in FORBIDDEN_ATTRIBUTES:
+                    late.append(
+                        f"{path}:{node.lineno}: attribut interdit : {node.attr!r}"
+                    )
+                elif node.attr in forbidden:
+                    late.append(
+                        f"{path}:{node.lineno}: accès interdit via attribut : "
+                        f"{node.attr!r}"
+                    )
+            elif kind is import_node:
+                for alias in node.names:
+                    self._check_py(alias.name, node.lineno, path, result, local_modules)
+            elif kind is import_from_node:
+                # Seul node.module est le module source ; les alias sont des symboles.
+                if node.level and node.level > 0:
+                    continue  # import relatif → local
+                if node.module:
+                    self._check_py(
+                        node.module, node.lineno, path, result, local_modules
+                    )
+        return late
 
     def _scan_imports_python(
         self,
@@ -497,7 +571,7 @@ class ASTScanner:
             result.add_error(f"{path}: lecture impossible : {e}")
             return
 
-        for node in ast.walk(tree):
+        for node in _nodes(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     self._check_py(alias.name, node.lineno, path, result, local_modules)
@@ -548,16 +622,42 @@ class ASTScanner:
 # ─────────────────────────────────────────────────────────────
 
 
-def _collect_local_modules(src_dir: Path) -> set[str]:
+def _nodes(tree: ast.AST):
+    """
+    Les nœuds de `tree`, dans l'ordre de `ast.walk` (en largeur).
+
+    `ast.walk` empile deux générateurs par nœud (`iter_child_nodes`, `iter_fields`) ; cette
+    boucle lit les champs directement et parcourt un arbre en deux fois moins de temps. Le
+    scan passe par ici pour chaque nœud de chaque fichier de chaque plugin, à chaque boot.
+    """
+    node_type = ast.AST
+    todo: deque[ast.AST] = deque((tree,))
+    pop, push = todo.popleft, todo.append
+    while todo:
+        node = pop()
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if isinstance(value, node_type):
+                push(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, node_type):
+                        push(item)
+        yield node
+
+
+def _collect_local_modules(src_dir: Path, files: list[Path] | None = None) -> set[str]:
     """
     Construit le set des modules locaux dans src/.
 
     Pour src/utils/helpers.py on enregistre "utils" ET "utils.helpers",
     couvrant `import utils`, `from utils import helpers`,
     `from utils.helpers import foo`.
+
+    `files` : les `.py` de `src_dir`, quand l'appelant les a déjà listés.
     """
     local: set[str] = set()
-    for py_file in src_dir.rglob("*.py"):
+    for py_file in src_dir.rglob("*.py") if files is None else files:
         rel = py_file.relative_to(src_dir).with_suffix("")
         parts = rel.parts
         for i in range(1, len(parts) + 1):
@@ -593,7 +693,7 @@ def _check_builtins_and_attrs(
             result.add_error(f"{path}: lecture impossible : {e}")
         return
 
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Name):
             if node.id in FORBIDDEN_BUILTINS:
                 result.add_error(
