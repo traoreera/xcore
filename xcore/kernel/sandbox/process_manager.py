@@ -26,6 +26,7 @@ from .ipc import (
     IPCMessageTooLarge,
     IPCProcessDead,
     IPCTimeoutError,
+    open_worker_channel,
 )
 from .isolation import RECYCLE_EXIT_CODE, DiskQuotaExceeded, DiskWatcher
 
@@ -213,24 +214,14 @@ class SandboxProcessManager:
                 continue
             env[key] = value
 
-        self._process = await asyncio.create_subprocess_exec(
+        # Le canal lit lui-même stdout (lecture directe) ; stdin et stderr
+        # restent ceux du Process.
+        self._process, self._channel = await open_worker_channel(
             python,
             str(worker_path),
             str(self.manifest.plugin_dir),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
             cwd=str(self.manifest.plugin_dir),
             env=env,
-            # Sans limit explicite, le StreamReader stdout reste à 64 Kio :
-            # toute réponse > 64 Kio échouait avant le contrôle max_output_size.
-            # Même valeur côté worker pour stdin (_SANDBOX_MAX_IPC_BYTES).
-            limit=STREAM_READER_LIMIT,
-            # user='xcore',
-            # group='sandbox'
-        )
-        self._channel = IPCChannel(
-            self._process,
             timeout=self.manifest.resources.timeout_seconds,
             max_concurrency=getattr(self.manifest.resources, "max_concurrency", 1),
         )
@@ -473,9 +464,21 @@ class SandboxProcessManager:
                 task.cancel()
         if self._channel:
             await self._channel.close()
-        await self._kill()
+        await self._terminate()
 
     async def _kill(self) -> None:
+        """Tue le worker, puis ferme son canal."""
+        await self._terminate()
+        # Le canal possède le pipe de stdout du worker (lecture directe) : il se
+        # ferme avec le process, sinon une relance remplaçait `_channel` en
+        # laissant l'ancien descripteur ouvert jusqu'au ramasse-miettes. APRÈS
+        # la fin du process, jamais avant : tuer un worker ne doit dépendre de
+        # rien qu'il ait à faire lui-même. Les appels encore en cours échouent
+        # en `IPCProcessDead`.
+        if self._channel is not None:
+            await self._channel.close()
+
+    async def _terminate(self) -> None:
         if self._process and self._process.returncode is None:
             try:
                 self._process.terminate()

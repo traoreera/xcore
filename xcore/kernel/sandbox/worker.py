@@ -241,10 +241,24 @@ try:
 except ImportError:  # Windows
     _resource = None
 
+# Référence capturée à l'import : un plugin qui remplacerait `time.process_time`
+# ne change pas l'horloge que lit le worker.
+from time import process_time as _process_time  # noqa: E402
+
+# Limites RLIMIT_CPU actuellement en place (souple, dure), telles que posées par
+# `_arm_cpu_budget`. None tant que rien n'a été armé.
+_cpu_armed: tuple[int, int] | None = None
+
 
 def _cpu_consumed() -> float:
-    usage = _resource.getrusage(_resource.RUSAGE_SELF)
-    return usage.ru_utime + usage.ru_stime
+    """
+    CPU (utilisateur + système) consommé par le processus, en secondes.
+
+    `process_time()` et non `getrusage()` : même grandeur — celle que compte
+    RLIMIT_CPU — sans construire la structure `rusage` et ses 16 champs. Lu deux
+    fois par requête (armement, puis test de recyclage).
+    """
+    return _process_time()
 
 
 def _arm_cpu_budget(hard: int | None = None) -> None:
@@ -255,16 +269,30 @@ def _arm_cpu_budget(hard: int | None = None) -> None:
     ensuite on garde celle déjà en place. Au dépassement de la limite souple le
     noyau envoie SIGXCPU ; sans handler (`signal` est interdit au plugin) c'est la
     fin du processus, que SandboxProcessManager détecte et relance.
+
+    La limite se compte en secondes entières : deux requêtes qui démarrent dans
+    la même seconde de CPU obtiennent la même valeur. L'appel système n'est donc
+    fait que lorsqu'elle change — une fois par seconde de CPU consommée, pas une
+    fois par requête (avant : `getrusage` + `getrlimit` + `setrlimit` à chaque
+    appel).
     """
+    global _cpu_armed
     if not _cpu_budget_s or _resource is None:
         return
     try:
         soft = int(_cpu_consumed()) + _cpu_budget_s + 1  # +1 : granularité 1 s
         if hard is None:
-            _, hard = _resource.getrlimit(_resource.RLIMIT_CPU)
+            if _cpu_armed is not None:
+                hard = _cpu_armed[1]
+            else:
+                _, hard = _resource.getrlimit(_resource.RLIMIT_CPU)
         if hard != _resource.RLIM_INFINITY:
             soft = min(soft, hard)
-        _resource.setrlimit(_resource.RLIMIT_CPU, (soft, hard))
+        limits = (soft, hard)
+        if limits == _cpu_armed:
+            return
+        _resource.setrlimit(_resource.RLIMIT_CPU, limits)
+        _cpu_armed = limits
     except Exception as e:
         logger.debug("cannot re-arm cpu budget", error=str(e))
 
@@ -970,13 +998,19 @@ def _send(transport, data: dict) -> None:
     # ou un transport fermé ne doit pas tuer la boucle du worker.
     try:
         line = json.dumps(data) + "\n"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
+        # La réponse de repli garde l'ipc_id et le jeton de la requête. Sans
+        # eux le kernel la prenait pour une ligne parasite : l'appelant
+        # attendait tout son délai (30 s par défaut) puis le worker était
+        # recyclé, pour un simple `set` ou `datetime` dans le résultat.
         line = (
             json.dumps(
                 {
                     "status": "error",
                     "msg": "réponse non sérialisable",
                     "code": "serialization_error",
+                    "ipc_id": data.get("ipc_id"),
+                    "ipc_token": data.get("ipc_token"),
                 }
             )
             + "\n"
@@ -1004,13 +1038,333 @@ def _trace_id_from_carrier(carrier: dict | None) -> str | None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Boucle principale du worker
+#  Serveur IPC du worker
 # ─────────────────────────────────────────────────────────────────────────────
+
+# Repli de la limite d'une ligne IPC quand le worker est lancé hors de
+# `SandboxProcessManager._spawn` (tests, exécution manuelle). Doit rester égal à
+# `ipc.STREAM_READER_LIMIT`, que ce module feuille ne peut pas importer.
+_DEFAULT_IPC_LIMIT = 512 * 1024 + 4096
+
+# `raw_decode` d'un décodeur gardé plutôt que `json.loads` : même analyse, sans
+# les deux passes de regex sur les blancs que `loads` fait autour du document
+# (mesuré : 1,45 µs → 0,94 µs par requête). Référence prise à l'import.
+_decode_json = json.JSONDecoder().raw_decode
+
+# Temps laissé au kernel, à l'arrêt du worker, pour lire les réponses déjà
+# écrites (voir `_IPCServer._flush`).
+_FLUSH_TIMEOUT_S = 2.0
+
+
+def _ipc_limit() -> int:
+    """
+    Taille maximale d'une ligne de requête, transmise par le kernel.
+
+    La valeur vient de `ipc.STREAM_READER_LIMIT` via l'environnement : ce module
+    est une FEUILLE et ne peut pas importer `ipc.py` (garde
+    `test_sandbox_worker_imports.py`). `_SANDBOX_*` est filtré de `manifest.env`,
+    un plugin ne peut donc pas la forcer.
+
+    Historique : le lecteur stdin était resté au défaut asyncio de 64 Kio alors
+    que le canal annonce 512 Kio — toute requête ≥ 64 Kio était écartée sans
+    réponse et l'appelant attendait tout son `timeout_seconds`.
+    """
+    try:
+        limit = int(os.environ.get("_SANDBOX_MAX_IPC_BYTES", "0"))
+    except ValueError:
+        limit = 0
+    return limit if limit > 0 else _DEFAULT_IPC_LIMIT
+
+
+class _StdoutProtocol(asyncio.BaseProtocol):
+    def connection_made(self, transport):
+        pass
+
+    def connection_lost(self, exc):
+        pass
+
+
+class _IPCServer(asyncio.Protocol):
+    """
+    Sert les requêtes IPC lues sur stdin.
+
+    Chaque requête est servie depuis `data_received`, au moment où le pipe la
+    livre. Avant, une boucle `await reader.readline()` lisait un `StreamReader` :
+    chaque requête traversait le tampon du lecteur, réveillait un futur, puis
+    attendait un tour de boucle d'événements de plus avant d'être servie.
+    Mesuré sur un aller-retour série : 37 µs de transport avec le lecteur en
+    flux, 20 µs en servant depuis la lecture.
+
+    Un handler = une tâche, démarrée immédiatement (`eager_start`). Le serveur
+    reste donc disponible pendant qu'un handler attend (I/O, sleep), ce qui
+    permet
+      - de répondre aux `ping` de la sonde de santé pendant un appel long —
+        sinon la sonde attendrait derrière l'appel, expirerait, et le kernel
+        recyclerait le worker en plein appel ;
+      - d'exécuter plusieurs handlers de front quand le kernel l'autorise
+        (`resources.max_concurrency`, 1 par défaut : le kernel n'envoie alors la
+        requête suivante qu'après la réponse à la précédente).
+    Le nombre de handlers simultanés est borné par le KERNEL, pas ici.
+    """
+
+    def __init__(self, plugin, loop: asyncio.AbstractEventLoop, limit: int) -> None:
+        self._plugin = plugin
+        self._loop = loop
+        self._limit = limit
+        self._out = None  # transport stdout, posé par `attach_output`
+        self._in = None  # transport stdin
+        # Début d'une ligne dont la fin n'est pas encore arrivée. Ne contient
+        # jamais de fin de ligne.
+        self._partial = bytearray()
+        # Vrai tant qu'on écarte la suite d'une ligne trop longue.
+        self._skipping = False
+        self._in_flight: set[asyncio.Task] = set()
+        self._stopping = False
+        # (ipc_id, ipc_token) de la requête `shutdown`, à qui répondre une fois
+        # les handlers en cours terminés.
+        self._shutdown: tuple | None = None
+        # Vrai quand le worker demande à être recyclé (plafond de CPU cumulé).
+        self.recycle = False
+        # Résolu à la fin du service : EOF, `shutdown` ou recyclage.
+        self.stopped: asyncio.Future = loop.create_future()
+
+    def attach_output(self, transport) -> None:
+        self._out = transport
+
+    # ── Protocole asyncio ────────────────────────────────────
+
+    def connection_made(self, transport) -> None:
+        self._in = transport
+
+    def eof_received(self):
+        self._stop()
+        return False
+
+    def connection_lost(self, exc) -> None:
+        self._stop()
+
+    def data_received(self, data: bytes) -> None:
+        if self._stopping:
+            return
+        start = 0
+        if self._skipping:
+            # Suite d'une ligne trop longue : écartée jusqu'à sa fin.
+            newline = data.find(b"\n")
+            if newline < 0:
+                return
+            self._skipping = False
+            start = newline + 1
+
+        partial = self._partial
+        end = len(data)
+        while start < end:
+            newline = data.find(b"\n", start)
+            if newline < 0:
+                # Ligne incomplète : on garde le début, la suite arrivera.
+                partial += data[start:] if start else data
+                if len(partial) > self._limit:
+                    self._skip_long_line(len(partial))
+                return
+            if partial:
+                partial += data[start : newline + 1]
+                line = bytes(partial)
+                partial.clear()
+            elif start == 0 and newline == end - 1:
+                line = data  # cas courant : une lecture, une requête
+            else:
+                line = data[start : newline + 1]
+            start = newline + 1
+            try:
+                self._on_line(line)
+            except Exception:
+                # Jamais une requête qui fait tomber la lecture en silence : les
+                # suivantes du même bloc seraient perdues avec elle.
+                logger.exception("ipc request dropped")
+            if self._stopping:
+                # `shutdown` ou recyclage : une requête déjà reçue n'est pas
+                # servie — le kernel voit la fin du worker et le relance.
+                return
+
+    # ── Requêtes ─────────────────────────────────────────────
+
+    def _skip_long_line(self, size: int) -> None:
+        """
+        Ligne plus longue que la limite du canal : écartée, sans tuer le worker
+        (et donc sans faire échouer les requêtes en cours ou à venir).
+
+        Défense en profondeur depuis que `IPCChannel._send_recv` refuse la
+        requête avant écriture : un appelant légitime n'arrive plus ici. Y
+        arriver signifie une écriture directe sur le stdin du worker ou une
+        limite désaccordée entre les deux côtés du canal. Impossible de
+        répondre : la ligne n'est pas désérialisée, son ipc_id est inconnu et
+        aucune réponse ne serait acceptée.
+        """
+        logger.warning("ipc line too long, skipped", size=size, limit=self._limit)
+        self._partial.clear()
+        self._skipping = True
+
+    def _reply(self, response: dict, ipc_id, ipc_token) -> None:
+        _stamp_ipc(response, ipc_id, ipc_token)
+        _send(self._out, response)
+
+    def _on_line(self, line: bytes) -> None:
+        # `line` porte sa fin de ligne.
+        if len(line) - 1 > self._limit:
+            logger.warning(
+                "ipc line too long, skipped", size=len(line) - 1, limit=self._limit
+            )
+            return
+
+        raw = line.decode("utf-8", errors="replace")
+        try:
+            # Cas courant : exactement un document JSON, puis la fin de ligne.
+            msg, end = _decode_json(raw)
+        except (ValueError, RecursionError):
+            end = -2  # jamais égal à `len(raw) - 1`, même pour une ligne vide
+        if end != len(raw) - 1:
+            # Chemin froid : ligne vide, entourée de blancs, ou invalide.
+            raw = raw.strip()
+            if not raw:
+                return
+            try:
+                msg = json.loads(raw)
+            except (ValueError, RecursionError) as e:
+                # RecursionError : document trop imbriqué pour être analysé.
+                self._reply(
+                    {
+                        "status": "error",
+                        "msg": f"JSON invalide : {e}",
+                        "code": "json_error",
+                    },
+                    None,
+                    None,
+                )
+                return
+
+        try:
+            action = msg.get("action", "")
+            payload = msg.get("payload", {})
+            trace_id = _trace_id_from_carrier(msg.get("trace_context"))
+            ipc_id = msg.get("ipc_id")
+            ipc_token = msg.get("ipc_token")
+        except Exception as e:
+            # JSON valide mais pas un objet (liste, nombre…) : réponse d'erreur
+            # sans identifiant à renvoyer.
+            self._reply(
+                {"status": "error", "msg": str(e), "code": "handler_error"},
+                None,
+                None,
+            )
+            return
+
+        if action == "ping":
+            self._reply({"status": "ok", "pong": True}, ipc_id, ipc_token)
+            return
+
+        if action == "shutdown":
+            # La réponse part de `finish()`, après celles des handlers en cours.
+            self._shutdown = (ipc_id, ipc_token)
+            self._stop()
+            return
+
+        # Démarrage IMMÉDIAT (`eager_start`) : le handler s'exécute tout de suite
+        # jusqu'à son premier `await` bloquant. S'il termine sans jamais
+        # attendre, la réponse est déjà partie et aucune tâche n'est planifiée.
+        task = asyncio.Task(
+            self._serve(action, payload, trace_id, ipc_id, ipc_token),
+            loop=self._loop,
+            eager_start=True,
+        )
+        if not task.done():
+            self._in_flight.add(task)
+            task.add_done_callback(self._in_flight.discard)
+
+    async def _serve(self, action: str, payload, trace_id, ipc_id, ipc_token) -> None:
+        response: dict
+        try:
+            # Budget CPU réarmé à chaque démarrage de handler. Avec plusieurs
+            # handlers de front il borne le CPU consommé depuis le DERNIER
+            # démarrage, plus par requête ; un handler qui monopolise le CPU
+            # bloque la boucle, donc aucun autre ne démarre pour le réarmer.
+            _arm_cpu_budget()
+            result = await self._plugin.handle(action, payload)
+            # Toujours un dict NEUF et ordinaire : la réponse reçoit ensuite
+            # l'ipc_id et le jeton du canal, que le plugin ne doit jamais voir.
+            # Estampiller son propre objet les lui livrait — il lui suffisait
+            # d'en garder la référence, ou de retourner une sous-classe de dict.
+            response = (
+                dict(result)
+                if isinstance(result, dict)
+                else {"status": "ok", "result": result}
+            )
+        except PermissionError as e:
+            logger.error("sandbox filesystem violation", error=str(e))
+            response = {
+                "status": "error",
+                "msg": str(e),
+                "code": "filesystem_denied",
+            }
+        except Exception as e:
+            logger.exception("handler error", action=action, trace_id=trace_id)
+            response = {"status": "error", "msg": str(e), "code": "handler_error"}
+
+        self._reply(response, ipc_id, ipc_token)
+
+        if not self.recycle and _needs_recycle():
+            logger.info(
+                "cpu ceiling nearly reached, recycling worker",
+                consumed_s=round(_cpu_consumed(), 1),
+                lifetime_s=_cpu_lifetime_s,
+            )
+            # Plus aucune requête n'est servie : les handlers déjà en cours
+            # terminent et répondent, puis le worker sort avec RECYCLE_EXIT_CODE.
+            self.recycle = True
+            self._stop()
+
+    # ── Arrêt ────────────────────────────────────────────────
+
+    def _stop(self) -> None:
+        if self._stopping:
+            return
+        self._stopping = True
+        # Ce qui reste dans le pipe y reste, comme quand plus personne ne lisait.
+        if self._in is not None:
+            with contextlib.suppress(Exception):
+                self._in.pause_reading()
+        if not self.stopped.done():
+            self.stopped.set_result(None)
+
+    async def finish(self) -> None:
+        """
+        Fin de service (EOF, `shutdown` ou recyclage) : les handlers encore en
+        cours terminent et envoient leur réponse, puis `shutdown` reçoit la sienne.
+        """
+        if self._in_flight:
+            await asyncio.gather(*self._in_flight, return_exceptions=True)
+        if self._shutdown is not None:
+            self._reply({"status": "ok", "msg": "shutdown"}, *self._shutdown)
+        await self._flush()
+
+    async def _flush(self) -> None:
+        """
+        Attend que les réponses déjà écrites soient parties.
+
+        Au-delà de la capacité du pipe, la fin d'une grosse réponse attend dans
+        le tampon du transport que le kernel lise. Sortir tout de suite la
+        tronquait : l'appelant recevait « EOF » pour un handler qui avait
+        pourtant terminé (systématique à 400 Kio). Borné : si le kernel ne lit
+        plus, le worker sort quand même.
+        """
+        out = self._out
+        if out is None:
+            return
+        deadline = self._loop.time() + _FLUSH_TIMEOUT_S
+        while out.get_write_buffer_size() and self._loop.time() < deadline:
+            await asyncio.sleep(0.002)
 
 
 async def _run(plugin_dir: Path) -> bool:
     """Boucle du worker. Retourne True si le worker demande à être recyclé."""
-    recycle = False
     # 1. Lecture du manifeste
     manifest = _load_manifest(plugin_dir)
 
@@ -1034,181 +1388,18 @@ async def _run(plugin_dir: Path) -> bool:
     if hasattr(plugin, "on_load"):
         await plugin.on_load()
 
-    # Limite du lecteur stdin. Sans `limit` explicite, asyncio retient 64 Kio :
-    # toute requête ≥ 64 Kio faisait lever `readline()` ci-dessous, le worker
-    # l'écartait et passait au message suivant SANS répondre, et l'appelant
-    # attendait tout son `timeout_seconds` (30 s par défaut) avant un
-    # IPCTimeoutError + recyclage — alors que la limite annoncée du canal est de
-    # 512 Kio. Le plafond n'était donc tenu que dans le sens réponse, dont le
-    # lecteur stdout avait été relevé (`process_manager._spawn`), pas ici.
-    #
-    # La valeur vient de `ipc.STREAM_READER_LIMIT` via l'environnement : ce
-    # module est une FEUILLE et ne peut pas importer `ipc.py` (garde
-    # `test_sandbox_worker_imports.py`). Le défaut ne sert qu'au worker lancé
-    # hors de `_spawn` (tests, exécution manuelle) ; `_SANDBOX_*` est filtré de
-    # `manifest.env`, un plugin ne peut donc pas le forcer.
-    try:
-        ipc_limit = int(os.environ.get("_SANDBOX_MAX_IPC_BYTES", "0"))
-    except ValueError:
-        ipc_limit = 0
-    if ipc_limit <= 0:
-        ipc_limit = 512 * 1024 + 4096
-
-    reader = asyncio.StreamReader(limit=ipc_limit)
-    protocol = asyncio.StreamReaderProtocol(reader)
+    # 4. Service. La sortie est branchée AVANT l'entrée : dès que stdin est
+    # connecté, une requête déjà présente dans le pipe est servie.
     loop = asyncio.get_running_loop()
-
-    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
-
-    class _StdoutProtocol(asyncio.BaseProtocol):
-        def connection_made(self, transport):
-            pass
-
-        def connection_lost(self, exc):
-            pass
-
+    server = _IPCServer(plugin, loop, _ipc_limit())
     transport, _ = await loop.connect_write_pipe(_StdoutProtocol, sys.stdout)
+    server.attach_output(transport)
+    await loop.connect_read_pipe(lambda: server, sys.stdin)
 
     logger.info("sandbox worker ready, listening on stdin")
 
-    # Un handler = une tâche. La boucle ci-dessous ne fait que LIRE : elle reste
-    # disponible pendant qu'un handler attend (I/O, sleep), ce qui permet
-    #   - de répondre aux `ping` de la sonde de santé pendant un appel long —
-    #     avant, la sonde attendait derrière l'appel en cours, expirait, et le
-    #     kernel recyclait le worker en plein appel ;
-    #   - d'exécuter plusieurs handlers de front quand le kernel l'autorise
-    #     (`resources.max_concurrency`, 1 par défaut : le kernel n'envoie alors
-    #     la requête suivante qu'après la réponse à la précédente).
-    # Le nombre de handlers simultanés est borné par le KERNEL, pas ici.
-    in_flight: set[asyncio.Task] = set()
-
-    async def _serve(action: str, payload, trace_id, ipc_id, ipc_token) -> None:
-        nonlocal recycle
-        response: dict
-        try:
-            # Budget CPU réarmé à chaque démarrage de handler. Avec plusieurs
-            # handlers de front il borne le CPU consommé depuis le DERNIER
-            # démarrage, plus par requête ; un handler qui monopolise le CPU
-            # bloque la boucle, donc aucun autre ne démarre pour le réarmer.
-            _arm_cpu_budget()
-            result = await plugin.handle(action, payload)
-            response = (
-                result
-                if isinstance(result, dict)
-                else {"status": "ok", "result": result}
-            )
-        except PermissionError as e:
-            logger.error("sandbox filesystem violation", error=str(e))
-            response = {
-                "status": "error",
-                "msg": str(e),
-                "code": "filesystem_denied",
-            }
-        except Exception as e:
-            logger.exception("handler error", action=action, trace_id=trace_id)
-            response = {"status": "error", "msg": str(e), "code": "handler_error"}
-
-        _stamp_ipc(response, ipc_id, ipc_token)
-        _send(transport, response)
-
-        if not recycle and _needs_recycle():
-            logger.info(
-                "cpu ceiling nearly reached, recycling worker",
-                consumed_s=round(_cpu_consumed(), 1),
-                lifetime_s=_cpu_lifetime_s,
-            )
-            recycle = True
-            # Réveille la boucle de lecture (bloquée dans readline) : elle
-            # s'arrête, les handlers déjà en cours terminent et répondent, puis
-            # le worker sort avec RECYCLE_EXIT_CODE.
-            reader.feed_eof()
-
-    while True:
-        try:
-            line = await reader.readline()
-        except (asyncio.IncompleteReadError, EOFError):
-            break
-        except ValueError as e:
-            # Ligne IPC plus longue que `ipc_limit` : readline() nettoie déjà
-            # son buffer interne avant de relever cette ValueError. Sans ce
-            # catch, une seule requête trop grosse tuait tout le worker (et donc
-            # toutes les requêtes en cours/à venir pour ce plugin), pas
-            # seulement celle-là.
-            #
-            # Défense en profondeur depuis que `IPCChannel._send_recv` refuse la
-            # requête avant écriture : un appelant légitime n'atteint plus cette
-            # branche. Y arriver signifie une écriture directe sur le stdin du
-            # worker ou une limite désaccordée entre les deux côtés du canal.
-            # Impossible de répondre ici : la ligne n'a jamais été désérialisée,
-            # donc son ipc_id est inconnu et aucune réponse ne serait acceptée.
-            logger.warning("ipc line too long, skipped", error=str(e))
-            continue
-
-        if not line or recycle:
-            # `recycle` : le plafond de CPU est presque atteint, une requête
-            # déjà reçue ne pourrait plus avoir son budget complet. Elle n'est
-            # pas servie — le kernel voit la fin du worker et le relance.
-            break
-
-        raw = line.decode("utf-8", errors="replace").strip()
-        if not raw:
-            continue
-
-        try:
-            msg = json.loads(raw)
-            action = msg.get("action", "")
-            payload = msg.get("payload", {})
-            trace_id = _trace_id_from_carrier(msg.get("trace_context"))
-            ipc_id = msg.get("ipc_id")
-            ipc_token = msg.get("ipc_token")
-        except json.JSONDecodeError as e:
-            response = {
-                "status": "error",
-                "msg": f"JSON invalide : {e}",
-                "code": "json_error",
-            }
-            _stamp_ipc(response, None, None)
-            _send(transport, response)
-            continue
-        except Exception as e:
-            # JSON valide mais pas un objet (liste, nombre…) : même réponse
-            # d'erreur qu'avant, sans identifiant à renvoyer.
-            response = {"status": "error", "msg": str(e), "code": "handler_error"}
-            _stamp_ipc(response, None, None)
-            _send(transport, response)
-            continue
-
-        if action == "ping":
-            response = {"status": "ok", "pong": True}
-            _stamp_ipc(response, ipc_id, ipc_token)
-            _send(transport, response)
-            continue
-
-        if action == "shutdown":
-            if in_flight:
-                await asyncio.gather(*in_flight, return_exceptions=True)
-            response = {"status": "ok", "msg": "shutdown"}
-            _stamp_ipc(response, ipc_id, ipc_token)
-            _send(transport, response)
-            break
-
-        # Démarrage IMMÉDIAT (`eager_start`) : le handler s'exécute tout de suite
-        # jusqu'à son premier `await` bloquant. S'il termine sans jamais
-        # attendre, la réponse est déjà partie et aucune tâche n'est planifiée —
-        # un handler trivial ne paie donc pas un tour de boucle de plus qu'avant.
-        task = asyncio.Task(
-            _serve(action, payload, trace_id, ipc_id, ipc_token),
-            loop=loop,
-            eager_start=True,
-        )
-        if not task.done():
-            in_flight.add(task)
-            task.add_done_callback(in_flight.discard)
-
-    # Fin de boucle (EOF, shutdown ou recyclage) : les handlers encore en cours
-    # terminent et envoient leur réponse avant l'arrêt du plugin.
-    if in_flight:
-        await asyncio.gather(*in_flight, return_exceptions=True)
+    await server.stopped
+    await server.finish()
 
     if hasattr(plugin, "on_unload"):
         try:
@@ -1220,7 +1411,7 @@ async def _run(plugin_dir: Path) -> bool:
         plugin._import_hook.uninstall()
 
     logger.info("sandbox worker stopped")
-    return recycle
+    return server.recycle
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -44,6 +44,19 @@ class TestPluginManifest:
 class TestApplyResourceLimits:
     """Test _apply_resource_limits function."""
 
+    @pytest.fixture(autouse=True)
+    def _restore_cpu_state(self, monkeypatch):
+        """
+        `_apply_resource_limits` écrit des globales du module worker (budget CPU,
+        limites en place). Sans restauration le budget restait ACTIF pour tous
+        les tests suivants du même process : le premier à exécuter un handler
+        posait une vraie limite RLIMIT_CPU sur pytest.
+        """
+        from xcore.kernel.sandbox import worker
+
+        for name in ("_cpu_budget_s", "_cpu_lifetime_s", "_cpu_armed"):
+            monkeypatch.setattr(worker, name, getattr(worker, name))
+
     def test_no_limit_set(self):
         """Test when no memory limit is set."""
         with patch.dict(
