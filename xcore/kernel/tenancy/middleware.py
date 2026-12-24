@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -26,6 +25,36 @@ from .services import _current_tenant_id, _validate_tenant
 
 if TYPE_CHECKING:
     from ...configurations.sections import TenancyConfig
+
+
+def _replayed_receive(request: Request, receive):
+    """
+    `receive` à donner à l'application en aval.
+
+    Tant que rien n'a lu le corps, c'est le `receive` d'origine. Si un backend
+    d'authentification l'a lu pour extraire son jeton, les messages ASGI sont
+    consommés : on rejoue alors le corps mis en cache par `Request`, une fois,
+    puis on rend la main au `receive` d'origine (déconnexion du client). C'est
+    ce que faisait `BaseHTTPMiddleware` ; sans cache (corps lu en flux), l'aval
+    reçoit un corps vide, comme avant.
+    """
+    if not getattr(request, "_stream_consumed", False):
+        return receive
+
+    replayed = False
+
+    async def _receive():
+        nonlocal replayed
+        if not replayed:
+            replayed = True
+            return {
+                "type": "http.request",
+                "body": getattr(request, "_body", b""),
+                "more_body": False,
+            }
+        return await receive()
+
+    return _receive
 
 
 def path_is_public(path: str, patterns: "tuple[str, ...] | list[str]") -> bool:
@@ -49,20 +78,48 @@ def path_is_public(path: str, patterns: "tuple[str, ...] | list[str]") -> bool:
     return False
 
 
-class TenantMiddleware(BaseHTTPMiddleware):
+# Rendu par `call_next` quand l'application en aval a déjà envoyé sa réponse :
+# `__call__` n'a alors plus rien à émettre.
+_ALREADY_SENT = object()
+
+
+class TenantMiddleware:
     """
     Lie le tenant_id de chaque requête HTTP au claim du principal authentifié.
 
     Configuré via integration.yaml section `tenancy`.
     Si tenancy.enabled=false → tenant_id = default_tenant sur toutes les requêtes,
     sans exiger d'identité.
+
+    Middleware ASGI PUR, pas un `BaseHTTPMiddleware` : ce dernier crée un groupe
+    de tâches et des flux mémoire à chaque requête pour faire tourner
+    l'application dans une tâche fille. Avec `TraceContextMiddleware`, les deux
+    représentaient ~70 % du temps d'une requête vers un plugin (mesuré). Toute
+    la DÉCISION reste dans `dispatch()`, inchangée ; `__call__` ne fait que la
+    brancher sur ASGI.
     """
 
     def __init__(self, app, config: "TenancyConfig | None" = None) -> None:
-        super().__init__(app)
+        self.app = app
         from ...configurations.sections import TenancyConfig as _TC
 
         self._cfg = config or _TC()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive)
+
+        async def call_next(_request: Request):
+            await self.app(scope, _replayed_receive(request, receive), send)
+            return _ALREADY_SENT
+
+        response = await self.dispatch(request, call_next)
+        if response is not _ALREADY_SENT:
+            # Refus prononcé ici (400/401/403) : l'application n'a pas été appelée.
+            await response(scope, receive, send)
 
     async def dispatch(self, request: Request, call_next) -> Response:
         if not self._cfg.enabled:
