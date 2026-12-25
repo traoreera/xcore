@@ -296,6 +296,7 @@ La bibliothèque native reste optionnelle pendant la migration : tant que le che
 | Fuite de secrets dans logs/traces/payload | Compromission comptes/nœuds | Pas de secret en payload, redaction, rotation/révocation | Phase 3/7 ; revue + tests |
 | Fuite d'info par labels de métriques | Exposition tenant/identifiants | Politique de cardinalité et de confidentialité des labels | Phase 7 |
 | Arrêt non déterministe | Requêtes perdues ou dupliquées | Séquence de drain/fermeture/quitte avec délais maximums | Phase 3/7 ; tests d'arrêt |
+| Plugin *sandboxed* qui contourne les gardes Python | Lecture des secrets du kernel, écriture hors de son dossier, accès réseau — sous le compte du kernel | Acquis V2 : processus séparé, plafonds mémoire/CPU, gardes Python. Confinement par le système d'exploitation **non décidé** ([ADR-028](V3_DECISIONS.md#adr-028--durcissement-du-sandbox-au-niveau-du-système)) | Ouvert ; à trancher avant la Phase 7 |
 
 **Risques propres à la frontière Rust/Python** : bug FFI ou mauvaise gestion du GIL (deadlock, crash) → façade minimale, pas de callback Python depuis un thread Rust, tests de round-trip ; `unsafe` injustifié → isolé/motivé/revu, `clippy -D warnings` ; blocage de la boucle asyncio → opérations bloquantes hors boucle, timeouts explicites ; divergence Python/Rust sur le codec → corpus commun exécuté des deux côtés ; dépendance native absente ou cassée → extension optionnelle et fallback Python.
 

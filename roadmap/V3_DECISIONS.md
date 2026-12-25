@@ -60,6 +60,7 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
 | [025](#adr-025--format-de-la-version-de-protocole) | Format de la version de protocole | Ouvert | Phase 3 |
 | [026](#adr-026--services-noyau-du-kernel-en-multi-nœuds) | Services noyau du kernel en multi-nœuds | Ouvert | Phase 4 |
 | [027](#adr-027--placement-et-déclaration-des-plugins-par-nœud) | Placement et déclaration des plugins par nœud | Ouvert | Phase 4 |
+| [028](#adr-028--durcissement-du-sandbox-au-niveau-du-système) | Durcissement du sandbox au niveau du système | Ouvert | Phase 7 |
 
 ### ADR-001 — Python comme plan de contrôle
 
@@ -263,6 +264,29 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
   3. **Capacités nommées** : `plugin.yaml` déclare des capacités requises et la configuration du nœud déclare les capacités fournies ; plus souple pour le failover, plus de concepts à documenter.
 - **À trancher avant** : Phase 4. Conditionne ADR-011 et la gestion de « cible inconnue » vs « cible connue mais aucun nœud éligible », qui ne sont pas la même erreur.
 
+### ADR-028 — Durcissement du sandbox au niveau du système
+
+- **Contexte** : un plugin *sandboxed* tourne dans son propre sous-processus (`xcore/kernel/sandbox/worker.py`). Son confinement a deux natures, relevées dans le code le 25/12/2026 :
+  - **Posé par le système d'exploitation**, donc hors de portée du code du plugin : la frontière de processus, le plafond mémoire (`RLIMIT_DATA`/`RLIMIT_RSS`), le budget CPU par requête et le plafond de vie du worker (`RLIMIT_CPU` souple et dur), un environnement reconstruit (ni `LD_*` ni `PYTHON*` venus du manifeste) et l'interpréteur du kernel plutôt qu'un interpréteur fourni par le plugin. Sous Windows, aucun plafond n'est posé.
+  - **Posé en Python, dans l'interpréteur qui exécute le plugin** : scan du code au chargement, liste de modules interdits (`os`, `sys`, `socket`, `ctypes`, `subprocess`, `threading`…), garde du système de fichiers par remplacement de `open` et de `pathlib`, blocage de l'exécution dynamique, d'`importlib`, de `ctypes` et des primitives de création de processus.
+- **Limite constatée** : les gardes Python sont une liste d'interdits, elles arrêtent les chemins qu'elles connaissent. Le dépôt en porte deux traces. Les accélérateurs C (`_socket`, `_posixsubprocess`, `_io`…) ont dû être interdits un par un, parce que chacun contournait les remplacements ; et le worker reste sur la boucle asyncio standard, parce que sous uvloop sockets et sous-processus passent par du code natif que les gardes ne voient pas. **Aucune règle du système ne retient un plugin qui trouverait un chemin non prévu** : ni filtre d'appels système, ni restriction de fichiers ou de réseau, ni compte distinct. Le worker tourne sous le compte du kernel : ce que ce compte peut lire (configuration, secrets, données des autres plugins) ou joindre sur le réseau, un plugin évadé le peut aussi.
+- **Ce que Rust ne change pas** : le code d'un plugin est du Python, donc le worker garde un interpréteur Python. La V3 déplace vers Rust le transport et le routage (spec §7, où le sandbox est une *destination*), pas le sandbox. Du code natif peut seulement **entourer** l'interpréteur : poser, avant le chargement du plugin, des règles que le noyau Linux applique ensuite quoi que fasse le code Python.
+- **Décision (Ouvert)** — quatre points à trancher, aucune valeur par défaut n'est adoptée :
+  1. **Niveau garanti.** Le sandbox contient-il un plugin *défaillant* (bogue, boucle, fuite mémoire : ce que la frontière de processus et les plafonds couvrent déjà) ou un plugin *hostile* (lecture des secrets du kernel, écriture hors de son dossier, ouverture du réseau) ? `doc/plugins/sandboxed-plugins.md` annonce « designed for untrusted or experimental code » : soit la seconde garantie est construite et testée, soit cette phrase est corrigée.
+  2. **Mécanismes**, cumulables :
+     - *filtre d'appels système* (seccomp) : refuse `socket`, `execve`, `ptrace`… ; posé par le processus sur lui-même, sans privilège, irréversible et hérité par ses enfants ;
+     - *restriction de fichiers et de réseau* (Landlock) : posée de la même façon ; disponibilité selon la version du noyau Linux ;
+     - *espaces de noms* (réseau, montage, PID) : vue réduite du système ; créés au lancement, et soumis à un privilège ou aux espaces de noms utilisateur non privilégiés, que certaines distributions et beaucoup de conteneurs restreignent ;
+     - *compte système distinct* par plugin : protège les fichiers du kernel par les droits Unix ; demande un privilège au lancement ;
+     - *cgroups* : plafonds de mémoire, de CPU et de nombre de processus plus exacts que les `RLIMIT_*` ; demandent une délégation par le déploiement ;
+     - *délégation au déploiement* : un conteneur ou un outil de confinement par plugin, documenté et non fourni.
+  3. **Où poser les règles.** (a) Le worker se restreint lui-même au démarrage, avant de charger le plugin — par l'extension native, ou par `ctypes` sans Rust ; (b) un lanceur natif prépare le confinement puis exécute Python, ce qui suppose de livrer un exécutable et non une extension (ADR-022) ; (c) un outil externe. Contraintes du dépôt : `worker.py` est un module feuille, et XCore doit rester installable et utilisable sans binaire natif (ADR-003).
+  4. **Mécanisme absent** (noyau trop ancien, macOS, Windows, conteneur qui l'interdit, extension non installée). Refuser de lancer un plugin *sandboxed*, ou le lancer avec le confinement actuel en le disant ? Dans les deux cas la règle d'ADR-021 s'applique : niveau explicite, jamais de repli silencieux, niveau actif de chaque worker visible au boot et dans un health check.
+- **Preuve attendue** : un corpus de tentatives d'évasion jouées dans un vrai worker, **gardes Python désactivées** — chaque couche doit tenir seule, sinon la seconde ne prouve rien. Le coût se mesure aussi : démarrage d'un worker (payé à chaque recyclage et dans le warm pool) et surcoût par appel, selon le [protocole de mesure](#référence-de-performance-et-protocole-de-mesure).
+- **Lien avec ADR-007** : en multi-nœuds, un plugin évadé atteint aussi ce qui identifie le nœud. ADR-007 doit dire où vit la clé du nœud en sachant que le sandbox tourne sous le même compte, que cette ADR soit tranchée ou non.
+- **Ce qui ne change pas** : les plugins *trusted* restent dans le processus du kernel, sans sandbox ; les gardes Python restent en place — seconde couche sous Linux, seul filtre des fichiers et du réseau ailleurs ; aucune clé de configuration n'est ajoutée avant qu'un mécanisme existe.
+- **À trancher avant** : Phase 7 (durcissement production). Rien n'empêche de trancher plus tôt, dès que le crate de la Phase 1 existe : la décision ne bloque aucune des phases 2 à 6.
+
 ---
 
 ## Questions ouvertes par phase
@@ -275,7 +299,7 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
 | **Phase 4 — Fédération** | ADR-010 (découverte), ADR-011 (sélection de nœud), ADR-026 (services noyau multi-nœuds), ADR-027 (placement des plugins), clés de configuration du cluster (ex-ADR-021) |
 | **Phase 5 — Événements** | ADR-012 (tenant sur événements), ADR-013 (rétention, ordre, redémarrage) |
 | **Phase 6 — Résilience** | ADR-014 à ADR-018 (idempotence, retry, circuit, failover, backpressure) |
-| **Phase 7 — Production** | ADR-019 (cardinalité), ADR-020 (drainage), ADR-022 (matrice wheels) |
+| **Phase 7 — Production** | ADR-019 (cardinalité), ADR-020 (drainage), ADR-022 (matrice wheels), ADR-028 (confinement du sandbox par le système) |
 
 Toute décision prise ici doit être répercutée dans [`V3_DESIGN.md`](V3_DESIGN.md) si elle change le comportement décrit, et dans la spécification si elle change la cible. **Tant qu'une question reste ouverte, la documentation la présente comme une limitation — jamais comme une garantie.**
 
