@@ -1,6 +1,6 @@
 # XCore V3 — Décisions, phases et critères de sortie
 
-> **État au 24/12/2026 — conception, plus l'enveloppe de référence.** Aucun code natif n'existe dans le dépôt. Une seule pièce de V3 est écrite : l'enveloppe logique d'ADR-005 a son implémentation Python de référence (`xcore/kernel/protocol/envelope.py`) et son corpus commun (`tests/fixtures/envelope/`). Elle n'est **pas branchée** : aucun message ne circule encore sous cette forme, et le format du canal sandbox est inchangé. Une décision notée « Arrêté » est une **exigence de conception, pas une preuve d'implémentation**. Les valeurs numériques de ce document sont des propositions à valider, sauf mention explicite du contraire.
+> **État au 31/12/2026 — conception, plus l'enveloppe de référence.** Aucun code natif n'existe dans le dépôt. Une seule pièce de V3 est écrite : l'enveloppe logique d'ADR-005 a son implémentation Python de référence (`xcore/kernel/protocol/envelope.py`) et son corpus commun (`tests/fixtures/envelope/`). Elle n'est **pas branchée** : aucun message ne circule encore sous cette forme, et le format du canal sandbox est inchangé. Une décision notée « Arrêté » est une **exigence de conception, pas une preuve d'implémentation**. Les valeurs numériques de ce document sont des propositions à valider, sauf mention explicite du contraire. **Forme de livraison arrêtée le 31/12/2026 (ADR-029)** : V3 est une option d'installation de `XCoreRuntime`, le noyau Python reste la ligne `2.x` sous maintenance continue, et le chemin Python est le chemin par défaut — définitivement, pas le temps d'une migration.
 
 Ce document est la **source unique** de tout ce qui a un statut dans V3 : décisions, écarts vs spécification, questions ouvertes, phases, critères de sortie, seuils de performance et outillage à mettre en place. La cible et le comportement attendu sont décrits dans [`V3_DESIGN.md`](V3_DESIGN.md) ; la spécification normative est [`V3_NATIVE_RUNTIME_SPEC.md`](V3_NATIVE_RUNTIME_SPEC.md).
 
@@ -17,15 +17,16 @@ Ce document est la **source unique** de tout ce qui a un statut dans V3 : décis
 
 ## Écarts assumés vs spécification normative
 
-Le [README de la roadmap](ROADMAP_PROGRESS.md) pose la règle : en cas de divergence, la spécification est la source de l'intention et **tout écart doit être résolu explicitement**. Les trois écarts connus à ce jour :
+Le [README de la roadmap](ROADMAP_PROGRESS.md) pose la règle : en cas de divergence, la spécification est la source de l'intention et **tout écart doit être résolu explicitement**. Les quatre écarts connus à ce jour :
 
 | # | Spécification | Notes de conception | Statut |
 | :--- | :--- | :--- | :--- |
 | **E1** | §15 nomme les champs `message_type`, `destination` et inclut `flags` | L'enveloppe de [`V3_DESIGN.md` §3.3](V3_DESIGN.md#33-enveloppe-logique-versionnée) utilise `kind` et `target`, ajoute `deadline_unix_ms`, et ne reprend pas `flags` | **Clos le 24/12/2026** — spécification §15 amendée, voir ADR-005 |
 | **E2** | §33 représente la version de protocole comme « protocol: 3.x » (majeur.mineur, visuellement lié à la version XCore) | `protocol_version: 1`, entier, explicitement indépendant des versions XCore/plugin/runtime | **Ouvert** — voir ADR-025 |
 | **E3** | La spécification ne mentionne nulle part les wheels, `manylinux` ou l'ABI stable | La matrice de packaging est une **addition des notes de conception**, hors spécification | **Assumé** — voir ADR-022 |
+| **E4** | §36 présentait le chemin Python comme un repli « important pendant la migration », valable « jusqu'à ce que l'implémentation native atteigne la maturité de production » | Le chemin Python est le chemin **par défaut, permanent** ; V3 est une option d'installation et le noyau reste sur la ligne `2.x` | **Clos le 31/12/2026** — spécification §36 amendée, voir ADR-029 |
 
-E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes de conception (ADR-005). E2 doit être clos **avant la Phase 3**, par alignement sur la spécification ou par amendement de la spécification. Tant qu'il est ouvert, le format de version ne peut pas être présenté comme arrêté — `protocol_version: 1` reste un entier provisoire.
+E1 et E4 sont clos par amendement de la spécification : §15 sur l'enveloppe des notes de conception (ADR-005), §36 sur la nature permanente du chemin Python (ADR-029). E2 doit être clos **avant la Phase 3**, par alignement sur la spécification ou par amendement de la spécification. Tant qu'il est ouvert, le format de version ne peut pas être présenté comme arrêté — `protocol_version: 1` reste un entier provisoire.
 
 ---
 
@@ -60,6 +61,7 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
 | [025](#adr-025--format-de-la-version-de-protocole) | Format de la version de protocole | Ouvert | Phase 3 |
 | [026](#adr-026--services-noyau-du-kernel-en-multi-nœuds) | Services noyau du kernel en multi-nœuds | Ouvert | Phase 4 |
 | [027](#adr-027--placement-et-déclaration-des-plugins-par-nœud) | Placement et déclaration des plugins par nœud | Ouvert | Phase 4 |
+| [029](#adr-029--v3-livrée-comme-option-dinstallation-v2-reste-le-runtime) | V3 livrée comme option d'installation, V2 reste le runtime | Arrêté (31/12/2026) / Ouvert | Phase 1 (packaging : Phase 7) |
 
 ### ADR-001 — Python comme plan de contrôle
 
@@ -77,13 +79,13 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
 
 - **Contexte** : l'extension native est optionnelle pendant la migration ; les plugins ne doivent pas dépendre d'un binaire.
 - **Décision (Arrêté)** : Rust est caché derrière un adaptateur Python ; aucune structure Rust ni handle réseau n'est exposé. L'absence du module choisit explicitement le chemin Python de référence. (spec §27, §36)
-- **Conséquences** : `import xcore` et `poetry build` doivent rester indépendants de l'extension ; la sélection du chemin actif doit être observable et testable (ADR-021).
+- **Conséquences** : `import xcore` et `poetry build` doivent rester indépendants de l'extension ; la sélection du chemin actif doit être observable et testable (ADR-021). Depuis ADR-029, ce « chemin Python de référence » est **permanent** : il n'est pas un repli de migration appelé à disparaître.
 
 ### ADR-004 — Migration incrémentale en sept phases
 
 - **Contexte** : livrer d'un coup transport, fédération et résilience rendrait la validation impossible.
 - **Décision (Arrêté)** : Native Core → IPC local → transport → fédération → événements distribués → résilience → durcissement production. (spec §35)
-- **Conséquences** : chaque phase a sa preuve de sortie ; la fenêtre de maintenance V2 court jusqu'au 31/12/2026 avant la Phase 1.
+- **Conséquences** : chaque phase a sa preuve de sortie. La fenêtre de maintenance V2 devait se clore le 31/12/2026 avant la Phase 1 ; **ADR-029 (31/12/2026) la remplace par une maintenance continue** : V2 reste le runtime et les phases n'en retirent rien.
 
 ### ADR-005 — Enveloppe logique versionnée
 
@@ -263,13 +265,35 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
   3. **Capacités nommées** : `plugin.yaml` déclare des capacités requises et la configuration du nœud déclare les capacités fournies ; plus souple pour le failover, plus de concepts à documenter.
 - **À trancher avant** : Phase 4. Conditionne ADR-011 et la gestion de « cible inconnue » vs « cible connue mais aucun nœud éligible », qui ne sont pas la même erreur.
 
+### ADR-029 — V3 livrée comme option d'installation, V2 reste le runtime
+
+- **Contexte** : ADR-004 fixait une fenêtre de maintenance V2 jusqu'au **31/12/2026**, avec la Phase 1 après sa clôture. La lecture implicite était celle d'une *transition* : V2 se fige, les Phases 1 à 7 remplacent progressivement le chemin Python, et une V3 finit par être *la* version. Ce qu'ADR-003 et ADR-021 n'avaient jamais tranché : le chemin Python est-il un **repli de migration** (temporaire, destiné à disparaître) ou le **chemin par défaut, définitif** ?
+  - Le paquet publié est `XCoreRuntime` (`pyproject.toml`), `requires-python >=3.12,<4.0`, avec douze extras déjà en service (`db`, `redis`, `metrics`, `tracing`, `sdk`, `xcli`, `cpp`, `all`…). Installer une capacité optionnelle par un extra est donc le geste que les utilisateurs connaissent déjà.
+  - Aucun code natif n'existe encore (voir l'état en tête de document) : la décision porte sur la *forme de livraison*, elle ne décrit aucune capacité acquise.
+- **Décision (Arrêté le 31/12/2026)** — V3 est une **option d'installation**, pas la suite de V2 :
+  1. **Pas de `XCoreRuntime 3.0.0` qui rendrait le natif obligatoire.** Le noyau Python reste la ligne `2.x`. V3 est distribuée séparément et tirée par un extra (`pip install "XCoreRuntime[native]"`) ; le nom de la distribution et la frontière des paquets relèvent d'ADR-022 et du point (b) ci-dessous.
+  2. **Le chemin Python est la référence permanente**, pas un repli de migration. Le mot « fallback » employé par ADR-003, par le MVP et par la Definition of Done se lit désormais ainsi : *chemin par défaut*. Aucune capacité existante de V2 ne devient conditionnée à la présence d'un binaire.
+  3. **Le noyau ne gagne aucune dépendance** : la liste `dependencies` de `pyproject.toml` reste inchangée, et `import xcore` comme `poetry build` restent indépendants de l'extension (ADR-003, critères de sortie Phase 1).
+  4. **Zéro surcoût quand l'extension est absente ou `off`.** Un incrément V3 qui ralentit le chemin par défaut n'est pas livrable sur ce chemin : le précédent est le codec strict d'ADR-005 (×3 à l'encodage, ×5 au décodage d'un petit message), qui n'a pas été branché sur le canal sandbox pour cette raison. Mesure avant/après selon le [protocole de mesure](#référence-de-performance-et-protocole-de-mesure).
+  5. **Deux trains de livraison, versionnés indépendamment** : `XCoreRuntime` 2.x continue de recevoir des mises à jour régulières (correctifs, performances, sécurité, documentation — ce que font déjà les cycles 2.11.x), et l'extension suit sa propre version. Trois axes de version restent **séparés** et ne doivent pas être indexés l'un sur l'autre : version XCore, version de protocole (ADR-025, écart **E2**), version de l'API d'extension.
+  6. **Les sept phases d'ADR-004 gardent leur ordre**, mais plus leur critère de fin : aucune phase ne retire le chemin Python ni ne clôt la maintenance V2. La Phase 2 (« déplacer les chemins IPC locaux à haute fréquence vers Rust ») **ajoute** un chemin natif sélectionnable ; elle ne remplace rien.
+  7. **CI** : la matrice par défaut reste « sans extension ». Le natif ajoute un job (voir [Outillage](#outillage-à-mettre-en-place-phase-1)), il n'en remplace aucun.
+  8. **Rien n'est ajouté avant la capacité** — même règle qu'ADR-021 pour `runtime.native` : l'extra n'entre pas dans `pyproject.toml` tant que la distribution n'existe pas sur l'index. Un extra qui pointe vers un paquet inexistant casse `pip install` au lieu de documenter une intention.
+- **Ouvert — à trancher avec la Phase 1** :
+  - **(a) Découverte de l'extension.** Le dépôt a **déjà** un mécanisme d'extension : `services.extensions` (chemin de module déclaré dans `integration.yaml`, `xcore/services/extensions/loader.py`). Une découverte par *entry points* en serait un second — donc deux endroits à inspecter quand rien ne se charge. L'activation, elle, est déjà tranchée (`runtime.native: auto | on | off`, ADR-021) : la découverte s'y raccroche et **ne crée pas une deuxième bascule**.
+  - **(b) Une distribution ou deux.** Le natif couvre les Phases 1–2 (IPC local, aucun réseau) *et* les Phases 3–6 (transport, fédération, événements, résilience). Un seul paquet, ou un paquet cluster au-dessus du cœur natif ? La frontière doit suivre celle des phases — un utilisateur mono-nœud ne doit pas installer un transport réseau pour accélérer son IPC local.
+  - **(c) Surface et version de l'API d'extension.** Une version d'API figée est nécessaire (incompatibilité = échec explicite au boot, jamais repli silencieux — ADR-021). Les contrats eux-mêmes doivent **réutiliser l'enveloppe d'ADR-005** plutôt que de redéclarer un contexte d'appel : `request_id`, `tenant_id`, `trace_context` et `deadline_unix_ms` y sont déjà, avec leur corpus. Un porteur de contexte parallèle donnerait deux sources de vérité sur le tenant et l'échéance.
+  - **(d) Point de délégation d'un appel distant.** Dans ce dépôt, l'endroit exact est `supervisor.call` lorsque `self._loader.has(plugin_name)` est faux — il rend aujourd'hui `not_found` ([supervisor.py:306](../xcore/kernel/runtime/supervisor.py#L306)). Contrainte : `FusedCallPath` doit rester équivalent à la chaîne générique (comparaison sur 1 500 scénarios, `tests/unit/kernel/test_fused_call_path.py`), et la route d'appel HTTP a son chemin rapide à garder aligné.
+- **Ce que cette décision ne tranche pas** : les questions distribuées restent celles du registre — codec et transport (ADR-006), identité de nœud (ADR-007), preuve de tenant (ADR-012), idempotence (ADR-014, et donc toute clé de retry transportée), politique en coupure réseau (ADR-016/017), matrice de wheels et ABI3 ≥ 3.12 conforme à `requires-python` (ADR-022). Aucune ne devient plus simple du fait que V3 soit optionnelle.
+- **Conséquences** : la promesse publique devient vérifiable — *un déploiement mono-serveur n'installe, ne charge et ne paie rien de la couche distribuée*. En échange, chaque capacité V3 doit avoir un comportement défini en l'absence de l'extension : soit elle n'existe pas (un appel distant sans extension est une erreur explicite, pas un appel dégradé), soit elle existe aussi sur le chemin Python. Un troisième cas — « ça marche, mais autrement » — est interdit.
+
 ---
 
 ## Questions ouvertes par phase
 
 | Phase | Questions à clore |
 | :--- | :--- |
-| **Phase 1 — Native Core** | Aucune : ADR-005 + écart **E1** et ADR-021 sont clos (24/12/2026) |
+| **Phase 1 — Native Core** | ADR-029 (a) découverte de l'extension, (b) frontière des distributions, (c) surface et version de l'API d'extension, (d) point de délégation d'un appel distant. ADR-005 + écart **E1** et ADR-021 sont clos (24/12/2026) ; la forme de livraison est arrêtée (31/12/2026) |
 | **Phase 2 — IPC local** | ADR-014 (idempotence locale), ADR-023 (seuils de promotion, critère mémoire) |
 | **Phase 3 — Transport** | ADR-006 (codec/transport), ADR-007 (identité), ADR-008 (rejeu), ADR-009 + ADR-025 + écart **E2** (version), ADR-012 (validation tenant), ADR-020 (connexions), horloge de l'échéance (ADR-005) |
 | **Phase 4 — Fédération** | ADR-010 (découverte), ADR-011 (sélection de nœud), ADR-026 (services noyau multi-nœuds), ADR-027 (placement des plugins), clés de configuration du cluster (ex-ADR-021) |
@@ -295,11 +319,11 @@ Toute décision prise ici doit être répercutée dans [`V3_DESIGN.md`](V3_DESIG
 | **6 — Résilience** | Circuit breaker, retries, failover, backpressure, health monitoring | Machines d'état, surcharge et pannes transitoires testées ; aucune répétition d'effet de bord sans idempotence |
 | **7 — Durcissement production** | Sécurité, benchmarks, chaos, observabilité, compatibilité protocole, tests de charge | Tous les critères de la Definition of Done sur une matrice de déploiement publiée |
 
-**Pas de calendrier.** Les phases sont ordonnées et gatées, mais **aucune n'est estimée ni datée** au-delà du jalon connu : la fenêtre de maintenance V2 court jusqu'au 31/12/2026 et la Phase 1 commence après sa clôture. Toute date avancée pour les Phases 2 à 7 serait une invention.
+**Pas de calendrier.** Les phases sont ordonnées et gatées, mais **aucune n'est estimée ni datée**. Depuis ADR-029 (31/12/2026) il n'y a plus de jalon de bascule : la maintenance V2 est continue, et la Phase 1 ouvre quand son outillage est en place — sans rien clore. Toute date avancée pour les Phases 1 à 7 serait une invention.
 
 ### MVP — Phase 1 « Native Core »
 
-**Intention** : livrer une frontière native compilable et testable, en conservant Python comme API et fallback de référence.
+**Intention** : livrer une frontière native compilable et testable, installable en option (ADR-029), en conservant Python comme API et comme chemin par défaut de référence.
 
 **Inclus**
 
@@ -332,7 +356,7 @@ Toute décision prise ici doit être répercutée dans [`V3_DESIGN.md`](V3_DESIG
 | :--- | :--- | :--- |
 | Phase 1A | Types/enveloppes et codec Rust, adaptateur Python | Corpus commun, erreurs et limites validés ; fallback conservé |
 | Phase 1B | Abstraction `NativeRuntime` et benchmarks | Tests de compatibilité, mesures Python/natif réplicables |
-| Phase 2 | Migration ciblée de l'IPC local à haut débit | Comparaison avant/après réussie ; Python reste un fallback activable |
+| Phase 2 | Chemin natif ciblé pour l'IPC local à haut débit | Comparaison avant/après réussie ; le chemin Python reste le défaut, sans régression mesurée |
 
 ### Niveaux de validation requis
 
@@ -358,9 +382,9 @@ V3 n'est complète que lorsque tous ces points sont **démontrés**, pas planifi
 - [ ] L'authentification des nœuds et le contrôle d'autorisation sont opérationnels.
 - [ ] Les scénarios de panne ont une couverture d'intégration et les tests de chaos contrôlés passent.
 - [ ] Des benchmarks reproductibles et des tests de charge sont établis et publiés.
-- [ ] Les plugins Python existants restent compatibles via l'API publique et le fallback.
+- [ ] Les plugins Python existants restent compatibles via l'API publique et le chemin Python par défaut.
 - [ ] Les versions de protocole, la matrice de plateformes et la procédure d'arrêt sont documentées et testées.
-- [ ] Tous les écarts **E1–E3** et toutes les questions ouvertes de ce registre sont clos ou documentés comme limitations assumées.
+- [ ] Tous les écarts **E1–E4** et toutes les questions ouvertes de ce registre sont clos ou documentés comme limitations assumées.
 
 **Critères de sortie sécurité** (sous-ensemble à vérifier avant de qualifier une capacité distribuée de prête) : authentification/autorisation de nœuds opérationnelles et testées ; tenant propagé et validé inter-nœuds ; limites de taille/profondeur/files appliquées et testées ; rejeu et incohérence de version rejetés ; scénarios de panne et chaos passés ; observabilité sans fuite de secrets et à cardinalité maîtrisée ; procédure d'arrêt et de drainage documentée et testée.
 

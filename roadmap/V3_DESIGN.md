@@ -1,6 +1,6 @@
 # XCore V3 — Conception : cible, invariants et compatibilité
 
-> **État au 24/12/2026 — conception, plus l'enveloppe de référence.** Aucun code natif n'existe dans le dépôt : pas de crate Rust, pas de chaîne de compilation native, pas de transport cluster. Seule l'enveloppe du §3.3 a une implémentation Python de référence et un corpus commun, non branchés (voir ADR-005). La fenêtre de maintenance V2 court jusqu'au **31/12/2026** et l'implémentation de la Phase 1 est prévue après sa clôture. Rien dans ce document ne doit être lu comme une capacité livrée ou une garantie de production.
+> **État au 31/12/2026 — conception, plus l'enveloppe de référence.** Aucun code natif n'existe dans le dépôt : pas de crate Rust, pas de chaîne de compilation native, pas de transport cluster. Seule l'enveloppe du §3.3 a une implémentation Python de référence et un corpus commun, non branchés (voir ADR-005). **V3 est une option d'installation de `XCoreRuntime` (ADR-029, 31/12/2026)** : le noyau Python reste la ligne `2.x` sous maintenance continue, et tout ce que décrit ce document ne s'applique qu'à un déploiement ayant installé l'extension. Rien ici ne doit être lu comme une capacité livrée ou une garantie de production.
 
 **Documents V3 — il n'y en a que trois :**
 
