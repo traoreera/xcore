@@ -1096,9 +1096,14 @@ Native Runtime available?
  Runtime  fallback
 ```
 
-This is important during migration.
+**Amended on 31/12/2026 (ADR-029).** The fallback is not a migration device with an end date. V3 ships as an **installation option** of `XCoreRuntime`, whose Python core stays on the `2.x` line under continuous maintenance; the Python implementation is therefore the **permanent default path**, not a temporary stand-in that the native runtime retires once it reaches production maturity.
 
-The Python implementation remains the reference compatibility implementation until the native implementation reaches production maturity.
+Consequences, normative:
+
+* No V3 phase MAY remove the Python path, and no existing V2 capability MAY become conditional on the presence of the native binary.
+* Installing nothing MUST remain a supported, first-class deployment: a single-node deployment MUST NOT install, import, or pay for the distributed layer.
+* Every V3 capability MUST have a defined behaviour when the extension is absent — either it does not exist (a remote call without the extension is an explicit error, never a degraded call), or it also exists on the Python path. "It works, but differently" is not an acceptable third case.
+* An increment that slows the default path down is not shippable on that path (see ADR-005 for the precedent: the strict codec was not wired into the sandbox channel for this reason).
 
 ---
 

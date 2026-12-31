@@ -8,7 +8,7 @@ This document outlines the current state of the XCore framework relative to the 
 | :--- | :--- | :--- | :--- |
 | **V1** | Kernel Foundation | **Completed** | 100% |
 | **V2** | Industrialization | **Completed** | 100% |
-| **V3** | Distribution | **Preparation** | 0% of distributed-runtime scope |
+| **V3** | Distribution (installation option — ADR-029) | **Preparation** | 0% of distributed-runtime scope (reference envelope aside) |
 | **V4** | Cloud Native | **Conceptual** | 5% |
 | **V5** | AI Native Intelligence | **Conceptual** | 0% |
 
@@ -50,14 +50,14 @@ This document outlines the current state of the XCore framework relative to the 
 | Advanced Hot Cache | ✅ | Tiered backend (memory L1 + Redis L2) — `xcore/services/cache/backends/tiered.py` |
 | Loader Optimizations | ✅ | Topological sort by waves implemented |
 
-**V2 maintenance window**: V2 remains feature-complete and in maintenance through **2026-12-31**. Production issues are handled in V2 maintenance releases, not folded into V3 work. This snapshot is dated **2026-12-09**, so the window is still active; see `CHANGELOG.md` for the patch history.
+**V2 maintenance — continuous since 2026-12-31 (ADR-029)**: the window that was to close on 2026-12-31 is replaced by maintenance with no end date. V2 remains **the** runtime and the `2.x` line keeps receiving regular updates (fixes, performance, security, documentation); V3 is an installation option on top of it, not its successor. Production issues are still handled in `2.x` releases; see `CHANGELOG.md` for the patch history.
 
 ---
 
 ## 🌐 V3 — Distribution
 **Goal: Scale out beyond a single process.**
 
-**Status snapshot (2026-12-09): design only; distributed-runtime implementation has not started.** The previous 25% estimate is withdrawn because no denominator or completion criteria supported it. No V3 code exists in the repository: no Rust crate, no native build chain, no cluster transport. A Rust build scaffold was briefly added and then **removed** — it carried no capability and made it look like Phase 1 had started. The V2 maintenance window remains active through 2026-12-31; Phase 1 implementation is planned after it closes.
+**Status snapshot (2026-12-31): design, plus the reference envelope; distributed-runtime implementation has not started.** The previous 25% estimate is withdrawn because no denominator or completion criteria supported it. **One piece of V3 is written**: the versioned logical envelope settled in ADR-005 has its Python reference implementation (`xcore/kernel/protocol/envelope.py`) and its shared corpus (`tests/fixtures/envelope/`) — and it is **not wired**: no message travels in that form yet and the sandbox channel format is unchanged. Everything else is absent: no Rust crate, no native build chain, no cluster transport. A Rust build scaffold was briefly added and then **removed** — it carried no capability and made it look like Phase 1 had started. Since **2026-12-31** (ADR-029), V3 is an **installation option**: `2.x` maintenance is continuous, Phase 1 no longer waits for a window to close, and no phase removes the Python path.
 
 **V3 design documentation is three files, no more**: the normative [`V3_NATIVE_RUNTIME_SPEC.md`](V3_NATIVE_RUNTIME_SPEC.md) is the source for the intended architecture; [`V3_DESIGN.md`](V3_DESIGN.md) derives the target (rationale for Rust, architecture, Python↔Rust boundary, distributed semantics, security, threat model, plugin compatibility); [`V3_DECISIONS.md`](V3_DECISIONS.md) is the single source for anything with a status (ADR register, assumed deviations from the specification, open questions per phase, phases and exit criteria, performance baseline). The [MkDocs overview](../doc/advanced/v3-runtime.md) is a public introduction.
 
@@ -65,6 +65,9 @@ This document outlines the current state of the XCore framework relative to the 
 
 | Feature | State | Location / Note |
 | :--- | :---: | :--- |
+| Versioned logical envelope (ADR-005) | ⚠️ | Python reference implementation `xcore/kernel/protocol/envelope.py` + shared corpus `tests/fixtures/envelope/` (283 decode cases, 24 encode, 7 deadline). **Not wired**: the sandbox channel format is unchanged; wiring it as-is would slow the V2 default path down (×3 encode / ×5 decode on a small message) |
+| Wire codec and transport | ❌ | Open — ADR-006; the logical envelope does not presume the codec |
+| Protocol version format | ❌ | Open — ADR-025, gap **E2**; `protocol_version: 1` is provisional |
 | Static Federation | ❌ | Not implemented |
 | FederatedHandler | ❌ | Not implemented |
 | Inter-node Routing | ❌ | Not implemented |
@@ -118,15 +121,15 @@ This document outlines the current state of the XCore framework relative to the 
 - **Full security audit + remediation (v2.9.x, PRs #321–#327)**: deep review of kernel, sandbox, tenancy and services (`AUDIT.md` tracker). Closed several sandbox escape vectors (`__main__`/worker imports exposing `builtins_open`, `asyncio.*` attribute access to `os`/`socket`/`subprocess`, unfiltered `manifest.env`, unsigned plugin `venv/bin/python` interpreter), require a valid authenticated tenant claim and reject a conflicting `X-Tenant-ID`, added optional `app.admin_key` scoping for IPC admin routes, and introduced per-request `ipc_id`/`ipc_token` echo so forged worker responses written directly on fd 1 are dropped. The IPC message-authentication pattern implemented here is the same mechanism V3's wire protocol (§15/§25 of `V3_NATIVE_RUNTIME_SPEC.md`) will need for node-to-node trust — it is a proven in-repo precedent, not a new design problem.
 - **Tenant isolation follow-up (current source tree)**: request-wide tenant/principal context, strict tenant-aware service wrappers, PostgreSQL-only DB isolation with schema checks, and tenant validation for explicit `KeyService` operations are covered in the current implementation and tests. These are single-node guarantees, not evidence that V3's inter-node tenant propagation is done.
 
-### Known limitations to track during the V2 maintenance window
+### Known limitations to track in `2.x` maintenance
 - **`self.tracer` / `self.metrics` / `self.health` are `None` inside ephemeral/sandboxed plugins** — no `PluginContext` is injected in `sandbox/worker.py`. Automatic supervisor-level tracing still covers those calls; only plugin-authored custom spans/metrics inside ephemeral code are affected. See `doc/observability/observability.md`.
 - **Tiered cache has no cross-node invalidation push** — L1 staleness is bounded by `ttl`, not eliminated. Acceptable trade-off, documented in `doc/services/cache.md`.
 - **`ExecutionMode.LEGACY` is still functionally a pure alias of `TRUSTED`**, and can still be requested explicitly (`execution_mode: legacy` in `plugin.yaml`) — only the *implicit* default changed (v2.6.2), the enum value itself was not retired. `LagacyActivator` (note the typo) remains dead code, raising `NotImplementedError` unconditionally — harmless (never instantiated: `PluginLoader` maps `ExecutionMode.LEGACY` to `TrustedActivator()`) but worth deleting in a future cleanup pass.
 - **Trusted Python plugins are not sandboxed by tenant wrappers** — the wrappers no longer publicly delegate to raw DB/cache/scheduler APIs, and unsupported DB isolation fails closed; internal Python attributes are still accessible to trusted code, which remains within the process trust boundary. V3 must separately authenticate nodes and propagate tenant context across the wire.
 - **`app.admin_key` is opt-in** — deployments that don't set it keep the historical single-key behavior for IPC admin routes. Set it to separate call credentials from administration credentials.
 
-### High-Priority Workstreams (V3, after the maintenance window)
-1. **Phase 1 — Native Core**: deliver the Rust runtime crate, Python bindings, native IPC abstraction, serialization and benchmark baseline while retaining the Python fallback.
+### High-Priority Workstreams (V3, alongside `2.x` maintenance)
+1. **Phase 1 — Native Core**: deliver the Rust runtime crate, Python bindings, native IPC abstraction, serialization and benchmark baseline as an installable option (ADR-029), the Python path staying the default.
 2. **Transport and federation**: implement node identity, connection management, remote calls, static federation and inter-node routing.
 3. **Distributed behavior**: propagate authenticated tenant context and XBus events across nodes; then add circuit breaking, retry, failover and backpressure.
 4. **Production gate**: complete the spec's integration, failure, chaos, compatibility, security, observability and load tests before calling V3 production-ready.

@@ -8,7 +8,7 @@ Ce document présente l'état actuel du framework XCore par rapport aux objectif
 | :--- | :--- | :--- | :--- |
 | **V1** | Fondation Kernel | **Terminé** | 100% |
 | **V2** | Industrialisation | **Terminé** | 100% |
-| **V3** | Distribution | **Préparation** | 0% du périmètre runtime distribué |
+| **V3** | Distribution (option d'installation — ADR-029) | **Préparation** | 0 % du périmètre runtime distribué (enveloppe de référence exceptée) |
 | **V4** | Cloud Native | **Démarré** | 5% |
 | **V5** | Intelligence Native | **Concept** | 0% |
 
@@ -50,14 +50,14 @@ Ce document présente l'état actuel du framework XCore par rapport aux objectif
 | Hot Cache avancé | ✅ | Backend étagé (mémoire L1 + Redis L2) — `xcore/services/cache/backends/tiered.py` |
 | Optimisations loader | ✅ | Tri topologique par vagues implémenté |
 
-**Fenêtre de maintenance V2** : V2 reste feature-complete et en maintenance jusqu'au **31/12/2026**. Les problèmes de production sont traités dans les releases de maintenance V2, pas intégrés au travail V3. Cet état est daté du **09/12/2026** : la fenêtre est toujours active. Voir `CHANGELOG.md`.
+**Maintenance V2 — continue depuis le 31/12/2026 (ADR-029)** : la « fenêtre » qui devait se clore le 31/12/2026 est remplacée par une maintenance sans terme. V2 reste **le** runtime et la ligne `2.x` continue de recevoir des mises à jour régulières (correctifs, performances, sécurité, documentation) ; V3 est une option d'installation par-dessus, pas son successeur. Les problèmes de production restent traités dans les releases 2.x. Voir `CHANGELOG.md`.
 
 ---
 
 ## 🌐 V3 — Distribution
 **Objectif : Sortir du mono-processus.**
 
-**État au 09/12/2026 : conception uniquement; l'implémentation du runtime distribué n'a pas commencé.** L'estimation précédente de 25 % est retirée, car elle ne reposait sur aucun dénominateur ni critère d'achèvement défini. Aucun code V3 n'existe dans le dépôt : pas de crate Rust, pas de chaîne de compilation native, pas de transport cluster. Un scaffold de compilation Rust a été introduit puis **retiré** : il ne portait aucune capacité et laissait croire que la Phase 1 avait commencé. La fenêtre de maintenance V2 reste active jusqu'au 31/12/2026; l'implémentation de la **Phase 1 — Native Core** est prévue après sa clôture.
+**État au 31/12/2026 : conception, plus l'enveloppe de référence; l'implémentation du runtime distribué n'a pas commencé.** L'estimation précédente de 25 % est retirée, car elle ne reposait sur aucun dénominateur ni critère d'achèvement défini. **Une seule pièce de V3 est écrite** : l'enveloppe logique arrêtée par ADR-005 a son implémentation Python de référence (`xcore/kernel/protocol/envelope.py`) et son corpus commun (`tests/fixtures/envelope/`) — et elle n'est **pas branchée** : aucun message ne circule encore sous cette forme et le format du canal sandbox est inchangé. Tout le reste est absent : pas de crate Rust, pas de chaîne de compilation native, pas de transport cluster. Un scaffold de compilation Rust a été introduit puis **retiré** : il ne portait aucune capacité et laissait croire que la Phase 1 avait commencé. Depuis le **31/12/2026** (ADR-029), V3 est une **option d'installation** : la maintenance de la ligne `2.x` est continue, la **Phase 1 — Native Core** n'attend plus la clôture d'une fenêtre, et aucune phase ne retire le chemin Python.
 
 **La documentation de conception V3 tient en trois fichiers, pas plus** : la [spécification normative `V3_NATIVE_RUNTIME_SPEC.md`](V3_NATIVE_RUNTIME_SPEC.md) reste la référence de la cible; [`V3_DESIGN.md`](V3_DESIGN.md) en décline la cible (pourquoi Rust, architecture, frontière Python↔Rust, sémantique distribuée, sécurité, modèle de menaces, compatibilité des plugins); [`V3_DECISIONS.md`](V3_DECISIONS.md) est la source unique de tout ce qui a un statut (registre ADR, écarts assumés vs spécification, questions ouvertes par phase, phases et critères de sortie, référence de performance). La [page MkDocs](../doc/advanced/v3-runtime.md) est l'introduction publique.
 
@@ -65,6 +65,9 @@ Ce document présente l'état actuel du framework XCore par rapport aux objectif
 
 | Fonctionnalité | État | Localisation / Note |
 | :--- | :---: | :--- |
+| Enveloppe logique versionnée (ADR-005) | ⚠️ | Implémentation Python de référence `xcore/kernel/protocol/envelope.py` + corpus commun `tests/fixtures/envelope/` (283 cas de décodage, 24 d'encodage, 7 d'échéance). **Non branchée** : le format du canal sandbox est inchangé ; la brancher telle quelle ralentirait le chemin par défaut de V2 (×3 à l'encodage / ×5 au décodage d'un petit message) |
+| Codec et transport filaire | ❌ | Ouvert — ADR-006 ; l'enveloppe logique ne présume pas du codec |
+| Format de la version de protocole | ❌ | Ouvert — ADR-025, écart **E2** ; `protocol_version: 1` est provisoire |
 | Federation statique | ❌ | Non implémenté |
 | FederatedHandler | ❌ | Non implémenté |
 | Routage inter-nœuds | ❌ | Non implémenté |
@@ -118,15 +121,15 @@ Ce document présente l'état actuel du framework XCore par rapport aux objectif
 - **Audit de sécurité complet + correctifs (v2.9.x, PRs #321–#327)** : revue approfondie du kernel, du sandbox, de la tenancy et des services (suivi dans `AUDIT.md`). Plusieurs vecteurs d'évasion sandbox fermés (`import __main__`/worker exposant `builtins_open`, accès `os`/`socket`/`subprocess` via attributs `asyncio.*`, `manifest.env` non filtré, interpréteur `venv/bin/python` du plugin exécuté sans signature), obligation d'un claim tenant authentifié valide et rejet d'un `X-Tenant-ID` divergent, clé optionnelle `app.admin_key` pour scoper les routes admin IPC, et `ipc_id`/`ipc_token` par requête pour qu'une réponse worker forgée écrite directement sur fd 1 soit ignorée. Le pattern d'authentification de message IPC implémenté ici est le même mécanisme dont le protocole filaire V3 aura besoin (§15/§25 de `V3_NATIVE_RUNTIME_SPEC.md`) pour la confiance inter-nœuds — précédent éprouvé dans le repo, pas un problème de design nouveau.
 - **Durcissement tenancy (arbre de travail actuel)** : contexte tenant/principal sur toute la requête, wrappers tenant-aware stricts, isolation DB PostgreSQL avec validation du schéma, et validation des opérations `KeyService` à tenant explicite sont présents dans l'implémentation et les tests. Ces garanties sont locales au nœud et ne signifient pas que la propagation V3 entre nœuds est achevée.
 
-### Limites connues à suivre pendant la fenêtre de maintenance V2
+### Limites connues à suivre dans la maintenance de la ligne `2.x`
 - **`self.tracer` / `self.metrics` / `self.health` valent `None` dans les plugins ephemeral/sandboxed** — aucun `PluginContext` injecté dans `sandbox/worker.py`. Le tracing automatique côté superviseur couvre quand même ces appels ; seuls les spans/métriques custom écrits dans le code d'un plugin ephemeral sont affectés.
 - **Le cache étagé n'a pas d'invalidation push inter-nœuds** — la fraîcheur du L1 est bornée par le `ttl`, pas garantie immédiate. Compromis assumé et documenté.
 - **`ExecutionMode.LEGACY` reste fonctionnellement un pur alias de `TRUSTED`**, et peut toujours être demandé explicitement (`execution_mode: legacy` dans `plugin.yaml`) — seul le défaut *implicite* a changé (v2.6.2), la valeur d'enum elle-même n'a pas été retirée. `LagacyActivator` (coquille dans le nom) reste du code mort, levant `NotImplementedError` inconditionnellement — sans danger (jamais instancié : `PluginLoader` fait pointer `ExecutionMode.LEGACY` vers `TrustedActivator()`) mais à supprimer dans un futur nettoyage.
 - **Les plugins Python de confiance ne sont pas sandboxés par les wrappers tenant** — les wrappers ne délèguent plus publiquement aux API DB/cache/scheduler brutes et l'isolation DB non prise en charge échoue explicitement; les attributs internes Python restent accessibles au code de confiance, qui demeure dans la frontière de confiance du processus. V3 devra authentifier les nœuds et propager séparément le contexte tenant sur le réseau.
 - **`app.admin_key` est opt-in** — les déploiements qui ne la définissent pas gardent le comportement historique à clé unique pour les routes admin IPC. La définir pour séparer les credentials d'appel de ceux d'administration.
 
-### Chantiers prioritaires (V3, après la fenêtre de maintenance)
-1. **Phase 1 — Native Core** : livrer le crate runtime Rust, les bindings Python, l'abstraction IPC native, la sérialisation et une base de benchmarks, tout en conservant le fallback Python.
+### Chantiers prioritaires (V3, en parallèle de la maintenance `2.x`)
+1. **Phase 1 — Native Core** : livrer le crate runtime Rust, les bindings Python, l'abstraction IPC native, la sérialisation et une base de benchmarks, installables en option (ADR-029), le chemin Python restant le défaut.
 2. **Transport et fédération** : implémenter l'identité des nœuds, la gestion des connexions, les appels distants, la fédération statique et le routage inter-nœuds.
 3. **Comportement distribué** : propager le tenant authentifié et les événements XBus entre nœuds, puis ajouter circuit breaker, retry, failover et backpressure.
 4. **Jalon de production** : terminer les tests d'intégration, d'échec, de chaos, de compatibilité, de sécurité, d'observabilité et de charge de la spécification avant de déclarer V3 prête pour la production.
