@@ -280,11 +280,12 @@ La bibliothèque native reste optionnelle pendant la migration : tant que le che
 
 **Actifs** : intégrité et confidentialité des messages inter-nœuds ; isolation du tenant vérifié (données, routage, traces, DB/cache/scheduler) ; disponibilité du cluster ; intégrité du plan de contrôle (registre, membership, politiques) ; secrets et surface d'administration.
 
-**Hypothèses de confiance** : un nœud joignable n'est pas de confiance tant qu'il n'est pas authentifié et autorisé ; un `tenant_id` de payload n'est jamais une preuve d'identité ; le code plugin *trusted* est in-process et non sandboxé (acquis V2), et la sandbox ne remplace pas l'authentification inter-nœuds ; le réseau inter-nœuds est hostile par défaut jusqu'à preuve cryptographique ou configurée.
+**Hypothèses de confiance** : un nœud joignable n'est pas de confiance tant qu'il n'est pas authentifié et autorisé ; un `tenant_id` de payload n'est jamais une preuve d'identité ; le code plugin *trusted* est in-process et non sandboxé (acquis V2), et la sandbox ne remplace pas l'authentification inter-nœuds ; le réseau inter-nœuds est hostile par défaut jusqu'à preuve cryptographique ou configurée ; **l'authentification borne qui entre, pas ce qui tourne sur un nœud déjà admis** — un nœud compromis détient des credentials valides, et aucun schéma d'authentification ne le distingue d'un nœud sain (ADR-030).
 
 | Menace | Impact | Mitigation attendue | Preuve / phase |
 | :--- | :--- | :--- | :--- |
 | Nœud usurpé rejoint le cluster | Exécution/routage non autorisé, fuite tenant | Identité mutuelle, autorisation, rejet explicite des versions inconnues | Phase 3 ; tests authN/authZ |
+| Nœud légitime **compromis** | Code arbitraire exécuté sous une identité admise, signature de code forgée, fuite tenant | Racine d'authentification asymétrique, moindre autorité déclarée par nœud, observation par les pairs exportée ; attestation matérielle pour une garantie forte | Phase 3–7 ; **aucune détection aujourd'hui** — voir ADR-030 |
 | Rejeu d'un message valide | Action dupliquée (effet de bord) | `request_id` + protection anti-rejeu, idempotence côté destinataire | Phase 3/6 ; tests de rejeu |
 | Fuite/contamination tenant inter-nœuds | Violation d'isolation | Tenant comme métadonnée de sécurité, validation après authN, refus d'incohérence | Phase 3–5 ; tests tenant bout-en-bout |
 | Message forgé ou altéré | Mauvaise action, confusion de routage | Intégrité des messages, rejet avant routage | Phase 3 ; corpus invalide |
