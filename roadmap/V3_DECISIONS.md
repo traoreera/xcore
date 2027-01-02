@@ -39,7 +39,7 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
 | [004](#adr-004--migration-incrémentale-en-sept-phases) | Migration incrémentale en sept phases | Arrêté | — (spec) |
 | [005](#adr-005--enveloppe-logique-versionnée) | Enveloppe logique versionnée | Arrêté (24/12/2026) | — (clos) |
 | [006](#adr-006--codec-et-transport-filaire) | Codec et transport filaire | Ouvert | Phase 3 |
-| [007](#adr-007--identité-et-authentification-des-nœuds) | Identité et authentification des nœuds | Ouvert | Phase 3 |
+| [007](#adr-007--identité-et-authentification-des-nœuds) | Identité et authentification des nœuds | Ouvert — racine asymétrique arrêtée (02/01/2027) | Phase 3 |
 | [008](#adr-008--protection-contre-le-rejeu) | Protection contre le rejeu | Ouvert | Phase 3 |
 | [009](#adr-009--négociation-de-version-du-protocole) | Négociation de version du protocole | Proposition | Phase 3 |
 | [010](#adr-010--fédération-statique-puis-découverte-dynamique) | Fédération statique puis découverte dynamique | Arrêté / Ouvert | Phase 4 |
@@ -60,6 +60,7 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
 | [025](#adr-025--format-de-la-version-de-protocole) | Format de la version de protocole | Ouvert | Phase 3 |
 | [026](#adr-026--services-noyau-du-kernel-en-multi-nœuds) | Services noyau du kernel en multi-nœuds | Ouvert | Phase 4 |
 | [027](#adr-027--placement-et-déclaration-des-plugins-par-nœud) | Placement et déclaration des plugins par nœud | Ouvert | Phase 4 |
+| [030](#adr-030--détection-de-compromission-dun-nœud) | Détection de compromission d'un nœud | Ouvert | Phase 3 / 4 / 7 |
 
 ### ADR-001 — Python comme plan de contrôle
 
@@ -115,7 +116,11 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
 
 - **Contexte** : un nœud joignable n'est pas un nœud de confiance ; le précédent sandbox `ipc_id`/`ipc_token` est un modèle local, pas un protocole réseau.
 - **Décision (Ouvert)** : exiger authentification mutuelle, autorisation, intégrité et validation de version. Mécanisme exact à arrêter, ainsi que la protection du transport et la gestion/rotation/révocation des secrets.
-- **Options** : certificats mutuels vs secrets provisionnés par nœud.
+- **Amendement (Arrêté le 02/01/2027)** — **la racine d'authentification est asymétrique.** Aucun secret partagé ne sert de preuve d'identité ni de signature de code entre nœuds : *une clé de vérification partagée est aussi une clé de signature*, donc tout nœud capable de vérifier est capable de forger. Le dépôt en porte le cas — `sign_plugin`/`verify_plugin` calculent un HMAC-SHA256 sur `app.secret_key` (`xcore/kernel/security/signature.py`) et chaque nœud a besoin de ce secret pour vérifier : un seul nœud compromis signe alors du code que tous les autres acceptent (ADR-030).
+  - **Ce que l'amendement engage** : la clé privée qui signe le **code** ne vit pas sur les nœuds ; la clé privée d'**identité** d'un nœud ne quitte pas ce nœud et n'est pas celle qui signe le code ; ce qu'un nœud porte pour vérifier ses pairs est **public**.
+  - **Ce qu'il ne tranche pas** : le mécanisme exact, la protection du transport, et la gestion/rotation/révocation — tous restent ouverts pour la Phase 3. « Secrets provisionnés par nœud » reste recevable comme protection de *transport*, jamais comme racine d'authentification.
+  - **Lien avec ADR-028** : le worker sandbox tourne sous le compte du kernel, donc une évasion lit ce que ce compte lit. *Où* vit la clé privée d'identité d'un nœud est autant une question d'ADR-028 que d'ADR-007.
+- **Options** : certificats mutuels vs clés brutes Ed25519 avec enveloppe signée — les deux asymétriques.
 - **À trancher avant** : Phase 3.
 
 ### ADR-008 — Protection contre le rejeu
@@ -263,6 +268,27 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
   3. **Capacités nommées** : `plugin.yaml` déclare des capacités requises et la configuration du nœud déclare les capacités fournies ; plus souple pour le failover, plus de concepts à documenter.
 - **À trancher avant** : Phase 4. Conditionne ADR-011 et la gestion de « cible inconnue » vs « cible connue mais aucun nœud éligible », qui ne sont pas la même erreur.
 
+### ADR-030 — Détection de compromission d'un nœud
+
+- **Contexte** : une question d'exploitation posée le 02/01/2027 — *avec la configuration actuelle, rien ne dit si un nœud est compromis*. Le constat de départ est plus dur que la question : **aucun schéma d'authentification ne peut le dire.** Un nœud compromis est, par définition, un nœud qui détient des credentials valides ; mTLS, Ed25519, DID ou registre de clés répondent tous à « détient-il la clé ? », et la réponse est oui. ADR-007 borne *qui entre* ; il ne dit rien de *ce qui tourne* sur un nœud déjà admis.
+- **Ce que l'état actuel rend non seulement invisible, mais informulable** — les quatre points sont relevés dans le code au 02/01/2027 :
+  1. **La signature de code est symétrique** : la clé qui vérifie est la clé qui signe (détail et conséquence dans l'amendement d'ADR-007). Un nœud compromis produit une signature valide pour du code arbitraire.
+  2. **Le journal d'audit vit sur le suspect** : `_ipc_audit` (100 000 entrées — appelant, action, tenant, statut, code, durée) est en mémoire du nœud (`xcore/kernel/runtime/supervisor.py`). Un témoignage que l'accusé écrit et conserve ne vaut rien contre lui.
+  3. **Rien ne déclare ce qu'un nœud est censé héberger** (ADR-027, ouvert) : toute demande de n'importe quel nœud est donc plausible, et il n'existe aucun comportement *déviant* à chercher. C'est le blocage de fond — l'absence de déclaration de placement rend la détection impossible **par construction**, pas par manque d'outillage.
+  4. **Le chemin d'entrée le plus court est déjà ouvert** (ADR-028) : le worker sandbox tourne sous le compte du kernel, donc une évasion lit la configuration et les secrets. Le scénario le plus probable n'est pas un attaquant réseau, c'est un plugin.
+- **Ce qui marche déjà et ne doit pas régresser** : `_verify_code` revérifie la signature à **chaque** chargement du code — reload d'un plugin *trusted* et chaque instance d'un plugin *ephemeral* comprises (`xcore/kernel/runtime/lifecycle.py`). La mécanique de re-vérification est la bonne ; seule la clé qu'elle emploie est à changer.
+- **Décision (Ouvert)** — trois leviers, dans cet ordre de rapport valeur/coût, et un plafond :
+  1. **Racine asymétrique** — tranchée par l'amendement d'ADR-007 (02/01/2027) : elle supprime la forge par un nœud compromis. Restent ouverts pour la Phase 3 : où vivent les clés, comment elles tournent, comment une révocation se propage et en combien de temps.
+  2. **Moindre autorité déclarée** (ADR-027 + ADR-012) — un nœud déclare les plugins qu'il héberge et l'ensemble des tenants qu'il sert ; une requête hors de cet ensemble devient une **violation de protocole**, refusable et journalisable, et non un appel inhabituel. C'est ce qui transforme « je ne sais pas » en « j'ai une règle que la compromission doit enfreindre ». Sans cette déclaration, le levier suivant n'a rien à mesurer.
+  3. **Observation par les pairs, exportée hors du nœud** — les seuls signaux qu'un nœud compromis ne peut pas blanchir sont ceux que les *autres* collectent : signature refusée, enveloppe refusée, tenant jamais servi qui apparaît, montée des refus de permission, appel hors capacités déclarées. À trancher : quels signaux, quel agrégat, où il est conservé, et à quelle cardinalité (ADR-019).
+  4. **Plafond — attestation enracinée dans le matériel** (quote TPM, informatique confidentielle) : seul mécanisme où le rapport d'intégrité n'est pas écrit par le suspect lui-même. Dépend du déploiement, donc jamais une exigence d'installation ; même règle qu'ADR-021 — niveau explicite, visible au boot et dans un health check, jamais de repli silencieux. Reporté en Phase 7, avec ADR-028.
+- **Ce que cette décision ne promettra pas** : un booléen « ce nœud est compromis ». Sans attestation matérielle, l'atteignable est de la **dérive détectée** et un **rayon d'explosion borné**. La réponse d'exploitation complémentaire est de **borner la fenêtre** — credentials à durée de vie courte et chemin de révocation rapide — plutôt que de prétendre fermer la porte. Toute page qui laisserait entendre l'inverse est à corriger : tant que la question est ouverte, c'est une limitation, jamais une garantie.
+- **Écarté comme réponse à *cette* question — le registre de clés sur chaîne de blocs** (proposition du 01/01/2027) : il répond à « quelles clés sont autorisées », pas à « laquelle est aux mains d'un autre », et il a l'effet pervers de **ressembler** à une réponse. Trois coûts relevés : la révocation arrive à la finalité du bloc, quand un nœud compromis doit être exclu en millisecondes ; la clé qui écrit au registre devient le véritable credential d'administration, donc la confiance est déplacée et non supprimée ; et c'est une dépendance réseau de plus sur un chemin qui doit fonctionner **en partition**. Un appel de chaîne sur le chemin d'un appel distant est exclu par la barre de performance d'ADR-023 autant que par la disponibilité.
+- **Retenu de la même proposition, sans chaîne — la partie W3C** : `did:key` n'est qu'une clé publique Ed25519 dans un encodage normalisé, et un *verifiable credential* à durée de vie courte est un candidat sérieux pour le format de preuve de tenant qu'ADR-012 laisse ouvert — vérifiable hors ligne, transportable dans un champ d'en-tête d'enveloppe. La **racine de confiance** (fichier statique d'ADR-010, registre HTTPS, journal de transparence, chaîne) doit rester une *interface* décidée en Phase 4, avec le fichier statique par défaut : la chaîne devient alors un choix de déploiement, jamais un engagement de protocole.
+- **Ordre recommandé** : ADR-028 (confinement système) et racine asymétrique d'abord — ils ferment le chemin d'entrée le plus probable et la forge ; ADR-027/012 ensuite, pour rendre la déviation exprimable ; la racine de confiance en dernier, c'est la moins urgente des trois.
+- **Preuve attendue** : un nœud qui charge du code non signé par la clé de release est refusé **par ses pairs**, pas seulement par lui-même ; une requête hors des capacités déclarées est refusée *et* visible depuis un autre nœud ; les deux rejoués en test d'intégration, pas seulement décrits.
+- **À trancher avant** : Phase 3 (clés, rotation, révocation — avec ADR-007), Phase 4 (moindre autorité — avec ADR-027 et ADR-012), Phase 7 (attestation matérielle et agrégat d'observation — avec ADR-019 et ADR-028).
+
 ---
 
 ## Questions ouvertes par phase
@@ -271,11 +297,11 @@ E1 est clos : la spécification §15 a été amendée sur l'enveloppe des notes 
 | :--- | :--- |
 | **Phase 1 — Native Core** | Aucune : ADR-005 + écart **E1** et ADR-021 sont clos (24/12/2026) |
 | **Phase 2 — IPC local** | ADR-014 (idempotence locale), ADR-023 (seuils de promotion, critère mémoire) |
-| **Phase 3 — Transport** | ADR-006 (codec/transport), ADR-007 (identité), ADR-008 (rejeu), ADR-009 + ADR-025 + écart **E2** (version), ADR-012 (validation tenant), ADR-020 (connexions), horloge de l'échéance (ADR-005) |
-| **Phase 4 — Fédération** | ADR-010 (découverte), ADR-011 (sélection de nœud), ADR-026 (services noyau multi-nœuds), ADR-027 (placement des plugins), clés de configuration du cluster (ex-ADR-021) |
+| **Phase 3 — Transport** | ADR-006 (codec/transport), ADR-007 (identité), ADR-008 (rejeu), ADR-009 + ADR-025 + écart **E2** (version), ADR-012 (validation tenant), ADR-020 (connexions), horloge de l'échéance (ADR-005), ADR-030 (clés, rotation, révocation) |
+| **Phase 4 — Fédération** | ADR-010 (découverte), ADR-011 (sélection de nœud), ADR-026 (services noyau multi-nœuds), ADR-027 (placement des plugins), ADR-030 (moindre autorité déclarée), clés de configuration du cluster (ex-ADR-021) |
 | **Phase 5 — Événements** | ADR-012 (tenant sur événements), ADR-013 (rétention, ordre, redémarrage) |
 | **Phase 6 — Résilience** | ADR-014 à ADR-018 (idempotence, retry, circuit, failover, backpressure) |
-| **Phase 7 — Production** | ADR-019 (cardinalité), ADR-020 (drainage), ADR-022 (matrice wheels) |
+| **Phase 7 — Production** | ADR-019 (cardinalité), ADR-020 (drainage), ADR-022 (matrice wheels), ADR-030 (attestation matérielle, agrégat d'observation) |
 
 Toute décision prise ici doit être répercutée dans [`V3_DESIGN.md`](V3_DESIGN.md) si elle change le comportement décrit, et dans la spécification si elle change la cible. **Tant qu'une question reste ouverte, la documentation la présente comme une limitation — jamais comme une garantie.**
 
@@ -362,7 +388,7 @@ V3 n'est complète que lorsque tous ces points sont **démontrés**, pas planifi
 - [ ] Les versions de protocole, la matrice de plateformes et la procédure d'arrêt sont documentées et testées.
 - [ ] Tous les écarts **E1–E3** et toutes les questions ouvertes de ce registre sont clos ou documentés comme limitations assumées.
 
-**Critères de sortie sécurité** (sous-ensemble à vérifier avant de qualifier une capacité distribuée de prête) : authentification/autorisation de nœuds opérationnelles et testées ; tenant propagé et validé inter-nœuds ; limites de taille/profondeur/files appliquées et testées ; rejeu et incohérence de version rejetés ; scénarios de panne et chaos passés ; observabilité sans fuite de secrets et à cardinalité maîtrisée ; procédure d'arrêt et de drainage documentée et testée.
+**Critères de sortie sécurité** (sous-ensemble à vérifier avant de qualifier une capacité distribuée de prête) : authentification/autorisation de nœuds opérationnelles et testées ; tenant propagé et validé inter-nœuds ; limites de taille/profondeur/files appliquées et testées ; rejeu et incohérence de version rejetés ; scénarios de panne et chaos passés ; observabilité sans fuite de secrets et à cardinalité maîtrisée ; procédure d'arrêt et de drainage documentée et testée ; **aucun secret partagé comme racine d'authentification**, et le niveau de détection d'un nœud compromis écrit — comme limitation assumée ou comme garantie testée, jamais implicite (ADR-030).
 
 Toute exception doit être présentée comme une limitation, jamais comme une case implicitement satisfaite. **Le statut de conception ou de Phase 1 ne vaut pas « V3 prête pour la production ».**
 
